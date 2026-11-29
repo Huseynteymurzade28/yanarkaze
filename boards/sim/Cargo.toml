@@ -10,7 +10,7 @@ name = "yanarkaze-sim"
 path = "src/main.rs"
 
 [dependencies]
-yanarkaze-core = { path = "../../core" }
+yanarkaze-core = { path = "../../core", features = ["video"] }
 critical-section = { version = "1", features = ["std"] }
 crossterm = "0.29"
 embassy-executor = { version = "0.10", features = ["platform-std", "executor-thread"] }

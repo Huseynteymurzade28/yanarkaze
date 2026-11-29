@@ -324,6 +324,12 @@ pub trait System {
         Err(HwError::Unsupported)
     }
 
+    /// With the board's own pull-ups off and weak pull-downs on, whether (SDA, SCL) still
+    /// read high: then a powered module's pull-up resistors are on that line.
+    fn i2c_pulled_up(&mut self) -> Result<(bool, bool), HwError> {
+        Err(HwError::Unsupported)
+    }
+
     async fn i2c_write(&mut self, _addr: u8, _bytes: &[u8]) -> Result<(), HwError> {
         Err(HwError::Unsupported)
     }

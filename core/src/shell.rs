@@ -82,7 +82,7 @@ pub(crate) const SYSTEM_COMMANDS: &[Command] = &[
 
 const GPIO_ACTIONS: &[&str] = &["on", "off", "toggle", "read"];
 pub(crate) const OLED_ACTIONS: &[&str] =
-    &["text", "temp", "dash", "life", "logo", "preview", "clear", "invert", "contrast", "on", "off", "color"];
+    &["text", "temp", "dash", "life", "video", "logo", "preview", "clear", "invert", "contrast", "on", "off", "color"];
 
 pub(crate) const HW_COMMANDS: &[Command] = &[
     cmd("pins", "", "which pins can do what on this board"),
@@ -106,7 +106,7 @@ pub(crate) const HW_COMMANDS: &[Command] = &[
     cmd("scope", "<pin> [us]", "oscilloscope on the OLED: frequency, duty, Vpp (scope A0 20 [trig mV])"),
     Command {
         completions: OLED_ACTIONS,
-        ..cmd("oled", "<action>", "displays: text <msg> | temp | dash | life | logo | preview | clear | color")
+        ..cmd("oled", "<action>", "displays: text <msg> | temp | dash | life | video | logo | preview | clear | color")
     },
 ];
 

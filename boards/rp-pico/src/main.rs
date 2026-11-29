@@ -66,7 +66,11 @@ type UsbDriver = Driver<'static, USB>;
 
 /// Writes in packets shorter than the 64-byte endpoint size, so the host never waits for
 /// a zero-length packet to finish a transfer.
-struct UsbTx(Sender<'static, UsbDriver>);
+struct UsbTx {
+    tx: Sender<'static, UsbDriver>,
+    /// Whether the terminal has had its moment to settle since it opened the port.
+    settled: bool,
+}
 
 impl embedded_io_async::ErrorType for UsbTx {
     type Error = core::convert::Infallible;
@@ -74,10 +78,22 @@ impl embedded_io_async::ErrorType for UsbTx {
 
 impl embedded_io_async::Write for UsbTx {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.0.wait_connection().await;
+        if !self.tx.dtr() {
+            self.settled = false;
+        }
+        self.tx.wait_connection().await;
+        if !self.settled {
+            // A port opens with the host's tty still echoing, until the terminal program
+            // switches it to raw mode: anything sent before then comes back as typed input
+            // (a screen of "unknown command: '38'"). Give the terminal a moment first.
+            Timer::after_millis(200).await;
+            self.settled = true;
+        }
         let n = buf.len().min(63);
         // If the host goes away mid-write the bytes are simply dropped.
-        let _ = self.0.write_packet(&buf[..n]).await;
+        if self.tx.write_packet(&buf[..n]).await.is_err() {
+            self.settled = false;
+        }
         Ok(n)
     }
 
@@ -304,7 +320,7 @@ async fn main(spawner: Spawner) {
     };
 
     spawner.spawn(usb_task(device).unwrap());
-    spawner.spawn(shell_task(sys, rx, UsbTx(sender), spawner).unwrap());
+    spawner.spawn(shell_task(sys, rx, UsbTx { tx: sender, settled: false }, spawner).unwrap());
     spawner.spawn(led_task(led).unwrap());
     spawner.spawn(button_task(BootselButton(p.BOOTSEL)).unwrap());
     spawner.spawn(sensor_task(sensor).unwrap());

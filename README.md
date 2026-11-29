@@ -121,8 +121,8 @@ Hardware (Pico 2, NUCLEO-L452RE and the simulator):
   scope <pin> [us]     oscilloscope on the OLED: frequency, duty, Vpp; + / - change the time
                        base, a third argument sets the trigger level (scope A0 20 1500)
   oled <action>        SSD1306 OLED at 0x3C (and a colour SSD1351): text <msg> | temp | dash |
-                       life | logo | preview | clear | invert | contrast <0-255> | on | off |
-                       color on|off|test|mandel
+                       life | video | logo | preview | clear | invert | contrast <0-255> | on |
+                       off | color on|off|test|mandel
 
 Files (ember, in flash: NUCLEO and the simulator):
   ls                   list the files
@@ -348,6 +348,10 @@ Then try `fade 16`, `adc 26 watch`, `knob 26 16` and `i2c scan`. With a 128x64 S
 OLED attached the logo appears at boot; try `oled text hello`, `oled dash` and `oled life`
 (`oled preview` draws the framebuffer in the terminal, so it works without a display too).
 `snake` and `2048` play on the OLED as well, alongside the terminal.
+
+`oled video` plays a 1-bit video at 30 fps (Bad Apple fits in 770 KB of flash). The video
+is not in git: make it with `tools/badapple.py <video file>`, which writes
+`core/assets/badapple.bin`, then build. Boards without the `video` feature leave it out.
 
 The RP2350's internal pull-downs suffer from erratum E9 (a pin that has been high holds
 itself at about 2 V); `gpio <pin> read down` works around it by briefly disabling the input

@@ -22,6 +22,8 @@ default = ["atomics-via-critical-section"]
 # portable-atomic then falls back to critical sections (native atomics are used elsewhere).
 # Turn this off if your HAL already configures portable-atomic (esp-hal does).
 atomics-via-critical-section = ["portable-atomic/critical-section"]
+# `oled video` plays assets/badapple.bin (made by tools/badapple.py); about 770 KB of flash.
+video = []
 
 [dev-dependencies]
 critical-section = { version = "1", features = ["std"] }

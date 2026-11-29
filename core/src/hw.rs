@@ -686,6 +686,15 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                 self.term.print(" (bus errors: check wiring, power and pull-ups)").await;
             }
             self.term.print("\r\n").await;
+            if let Ok((sda, scl)) = self.sys.i2c_pulled_up() {
+                let seen = |up: bool| if up { "a module pulls it up" } else { "nothing pulls it up" };
+                out!(self.term, "wires: SDA {}, SCL {}\r\n", seen(sda), seen(scl));
+                if !(sda && scl) {
+                    self.term
+                        .print("(no pull-up: the wire is on another pin or loose, or the module has no power)\r\n")
+                        .await;
+                }
+            }
         }
         for addr in found {
             let name = i2c_device_name(addr);
@@ -796,7 +805,7 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
     }
 
     pub(crate) async fn cmd_oled(&mut self, rest: &str) {
-        const USAGE: &str = "oled text <msg> | temp | dash | life | logo | preview | clear | invert | contrast <0-255> | on | off | color on|off|test|mandel";
+        const USAGE: &str = "oled text <msg> | temp | dash | life | video | logo | preview | clear | invert | contrast <0-255> | on | off | color on|off|test|mandel";
         let (typed, arg) = crate::shell::split_word(rest);
         // Accept unambiguous abbreviations: `oled tex hi` is `oled text hi`.
         let Some(action) = crate::shell::resolve(typed, crate::shell::OLED_ACTIONS) else {
@@ -870,6 +879,7 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
             "temp" => self.oled_temp().await,
             "dash" => self.oled_dash().await,
             "life" => self.oled_life().await,
+            "video" => self.oled_video().await,
             _ => {
                 out!(self.term, "usage: {USAGE}\r\n");
                 return;
@@ -1064,6 +1074,58 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                 return Ok(());
             }
         }
+    }
+
+    /// Plays the built-in video in time with the clock: a frame that would come late is
+    /// decoded but not sent, so a slow bus drops frames instead of slowing the video down.
+    async fn oled_video(&mut self) -> Result<(), HwError> {
+        use embassy_time::{Duration, Instant};
+        let Some(data) = crate::video::DATA else {
+            if cfg!(feature = "video") {
+                self.term.print("no video built in: run tools/badapple.py <video file>, then build again\r\n").await;
+            } else {
+                self.term.print("this board is built without video (no room in its flash)\r\n").await;
+            }
+            return Ok(());
+        };
+        let Some(mut video) = crate::video::Video::new(data) else {
+            self.term.print("error: the built-in video is damaged\r\n").await;
+            return Ok(());
+        };
+        self.oled_init().await?;
+        let secs = video.frames as u32 / video.fps as u32;
+        out!(
+            self.term,
+            "{} frames at {} fps ({}:{:02}), any key stops\r\n",
+            video.frames,
+            video.fps,
+            secs / 60,
+            secs % 60
+        );
+        self.oled.clear();
+        let period = Duration::from_hz(video.fps as u64);
+        let start = Instant::now();
+        let (mut shown, mut dropped) = (0u32, 0u32);
+        for frame in 0..video.frames as u32 {
+            if !video.next(&mut self.oled.fb) {
+                self.term.print("error: the built-in video is damaged\r\n").await;
+                break;
+            }
+            let due = start + period * (frame + 1);
+            if Instant::now() < due {
+                self.oled_flush().await?;
+                shown += 1;
+            } else {
+                dropped += 1;
+            }
+            if self.key_or_timeout(due.saturating_duration_since(Instant::now()).as_millis()).await {
+                break;
+            }
+        }
+        let secs = start.elapsed().as_secs();
+        out!(self.term, "{shown} frames shown, {dropped} dropped, in {}:{:02}\r\n", secs / 60, secs % 60);
+        self.oled.clear();
+        self.oled_flush().await
     }
 }
 

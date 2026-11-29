@@ -31,7 +31,7 @@ use embassy_rp::watchdog::{ResetReason, Watchdog as RpWatchdog};
 use embassy_rp::{bind_interrupts, otp, pac};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::{Duration, with_timeout};
+use embassy_time::{Duration, Timer, with_timeout};
 use embassy_usb::class::cdc_acm::{CdcAcmClass, Receiver, Sender, State};
 use embassy_usb::{Builder, UsbDevice};
 use heapless::String;
@@ -130,7 +130,11 @@ type UsbDriver = Driver<'static, USB>;
 
 /// Writes in packets shorter than the 64-byte endpoint size, so the host never waits for
 /// a zero-length packet to finish a transfer.
-struct UsbTx(Sender<'static, UsbDriver>);
+struct UsbTx {
+    tx: Sender<'static, UsbDriver>,
+    /// Whether the terminal has had its moment to settle since it opened the port.
+    settled: bool,
+}
 
 impl embedded_io_async::ErrorType for UsbTx {
     type Error = core::convert::Infallible;
@@ -138,10 +142,22 @@ impl embedded_io_async::ErrorType for UsbTx {
 
 impl embedded_io_async::Write for UsbTx {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.0.wait_connection().await;
+        if !self.tx.dtr() {
+            self.settled = false;
+        }
+        self.tx.wait_connection().await;
+        if !self.settled {
+            // A port opens with the host's tty still echoing, until the terminal program
+            // switches it to raw mode: anything sent before then comes back as typed input
+            // (a screen of "unknown command: '38'"). Give the terminal a moment first.
+            Timer::after_millis(200).await;
+            self.settled = true;
+        }
         let n = buf.len().min(63);
         // If the host goes away mid-write the bytes are simply dropped.
-        let _ = self.0.write_packet(&buf[..n]).await;
+        if self.tx.write_packet(&buf[..n]).await.is_err() {
+            self.settled = false;
+        }
         Ok(n)
     }
 
@@ -462,6 +478,34 @@ impl System for PicoSystem {
         self.recover_bus()
     }
 
+    fn i2c_pulled_up(&mut self) -> Result<(bool, bool), HwError> {
+        let (sio, io) = (pac::SIO, pac::IO_BANK0);
+        let mask = (1u32 << I2C_SDA) | (1u32 << I2C_SCL);
+        // Drive both lines low for a moment, so a pin left floating starts low (and RP2350
+        // erratum E9 cannot hold it high), then let go with only the weak pull-downs on.
+        sio.gpio_out(0).value_clr().write_value(mask);
+        sio.gpio_oe(0).value_set().write_value(mask);
+        for pin in [I2C_SDA, I2C_SCL] {
+            pac::PADS_BANK0.gpio(pin).modify(|w| {
+                w.set_pue(false);
+                w.set_pde(true);
+            });
+            io.gpio(pin).ctrl().write(|w| w.set_funcsel(pac::io::vals::Gpio0ctrlFuncsel::SIOB_PROC_0 as _));
+        }
+        cortex_m::asm::delay(1_500); // ~10 us
+        sio.gpio_oe(0).value_clr().write_value(mask);
+        cortex_m::asm::delay(15_000); // ~100 us: a 10k pull-up has long won by then
+        let input = sio.gpio_in(0).read();
+        for pin in [I2C_SDA, I2C_SCL] {
+            pac::PADS_BANK0.gpio(pin).modify(|w| {
+                w.set_pde(false);
+                w.set_pue(true);
+            });
+            io.gpio(pin).ctrl().write(|w| w.set_funcsel(FUNC_I2C));
+        }
+        Ok((input & (1 << I2C_SDA) != 0, input & (1 << I2C_SCL) != 0))
+    }
+
     async fn i2c_write(&mut self, addr: u8, bytes: &[u8]) -> Result<(), HwError> {
         let r = with_timeout(I2C_TIMEOUT, self.i2c.write_async(addr, bytes.iter().copied())).await;
         self.i2c_result(r)
@@ -598,7 +642,7 @@ async fn main(spawner: Spawner) {
     let sensor = DieSensor { adc };
 
     spawner.spawn(usb_task(device).unwrap());
-    spawner.spawn(shell_task(sys, rx, UsbTx(sender), spawner).unwrap());
+    spawner.spawn(shell_task(sys, rx, UsbTx { tx: sender, settled: false }, spawner).unwrap());
     spawner.spawn(led_task(led).unwrap());
     spawner.spawn(button_task(PinButton(Input::new(p.PIN_15, Pull::Up))).unwrap());
     spawner.spawn(sensor_task(sensor).unwrap());
