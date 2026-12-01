@@ -34,6 +34,7 @@ mod state;
 mod textedit;
 mod video;
 mod yeloka;
+mod yeloka_host;
 
 pub mod button;
 pub mod led;

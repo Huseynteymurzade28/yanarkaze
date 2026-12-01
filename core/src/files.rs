@@ -150,60 +150,6 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
         }
     }
 
-    /// Runs a yeloka program from a file.
-    pub(crate) async fn cmd_yeloka(&mut self, name: Option<&str>) {
-        let Some(name) = name else {
-            self.term.print("usage: yeloka <file>   (a small language: let, print, if, while)\r\n").await;
-            return;
-        };
-        let read = match ember(&mut self.sys) {
-            Ok(mut fs) => fs.read(name, &mut self.bufs.file).await,
-            Err(e) => Err(e),
-        };
-        let n = match read {
-            Ok(n) => n,
-            Err(e) => {
-                out!(self.term, "{name}: {e}\r\n");
-                return;
-            }
-        };
-        let Ok(src) = core::str::from_utf8(&self.bufs.file[..n]) else {
-            out!(self.term, "{name}: not text\r\n");
-            return;
-        };
-        use crate::yeloka::{Program, Step};
-        let mut program = Program::new(src);
-        // Every so many steps, and after every line, other tasks get a turn and a key stops
-        // the program (a loop may well never end on its own).
-        let mut steps = 0u32;
-        loop {
-            let check = match program.step() {
-                Ok(Step::Ran) => {
-                    steps += 1;
-                    steps.is_multiple_of(256)
-                }
-                Ok(Step::Printed) => {
-                    self.term.print(program.output()).await;
-                    self.term.print("\r\n").await;
-                    true
-                }
-                Ok(Step::Done) => break,
-                Err(e) => {
-                    out!(self.term, "{name}: {e}\r\n");
-                    break;
-                }
-            };
-            if check {
-                embassy_futures::yield_now().await;
-                if crate::shell::key_or_timeout_in(&mut self.rx, self.in_menu, 0).await.is_some() {
-                    self.menu_stopped |= self.in_menu;
-                    self.term.print("stopped\r\n").await;
-                    break;
-                }
-            }
-        }
-    }
-
     pub(crate) async fn cmd_df(&mut self) {
         let result = match ember(&mut self.sys) {
             Ok(mut fs) => fs.list().await.map(|files| (files, fs.capacity())),

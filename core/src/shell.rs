@@ -118,7 +118,7 @@ pub(crate) const FILE_COMMANDS: &[Command] = &[
     cmd("df", "", "how much room the files take"),
     cmd("edit", "<file>", "full-screen editor: arrows move, ^S saves, ^X quits"),
     cmd("format", "yes", "erase every file and start ember afresh"),
-    cmd("yeloka", "<file>", "run a program in yeloka: let, print, if/else, while (early days)"),
+    cmd("yeloka", "<file>", "run a yeloka program (.ylk): let, print, if/else, while, sleep(), gpio(), ..."),
     cmd("run", "<file> [args]", "run a script: a command per line, # comments, $1..$9 (or just: boot)"),
 ];
 

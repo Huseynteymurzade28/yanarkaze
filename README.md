@@ -216,14 +216,32 @@ yanarkaze> run greet Ayse > out.txt    -> what it printed, in a file
 yeloka is a small language for scripts that need logic, just begun: integers, variables,
 `+ - * / %`, comparisons, `and` / `or` / `not`, `print`, `if` / `else if` / `else` and
 `while`, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
-program, so a loop that never ends is fine:
+program, so a loop that never ends is fine. Its files end in `.ylk`. It reaches the hardware
+through calls:
+
+| call                       | does                                                       |
+|----------------------------|------------------------------------------------------------|
+| `sleep(ms)`                | waits                                                      |
+| `gpio(pin)`                | reads a pin: 0 or 1                                        |
+| `gpio(pin, v)`             | sets a pin low (0) or high (anything else)                 |
+| `adc(pin)`                 | the voltage on a pin, in mV                                |
+| `pwm(pin, percent[, hz])`  | PWM, 0-100 % (1000 Hz unless given)                        |
+| `temp()`                   | the chip's temperature, whole degrees C                    |
+| `button()`                 | 1 if the button was pressed since it was last asked        |
+| `oled(...)`                | shows its arguments on the display, joined like `print`    |
+
+A pin is its name in quotes (`"PA5"`, `"GP16"`, `"A0"`) or its number.
 
 ```
-let n = 1
-while n <= 5 {
-    if n % 2 == 0 { print n, "even" } else { print n, "odd" }
+# blink.ylk: blinks an LED on D2 until the button is pressed, then shows the temperature
+let n = 0
+while not button() {
+    gpio("D2", n % 2)
+    sleep(250)
     n = n + 1
 }
+print "blinked", n / 2, "times"
+oled("temp", temp(), "C")
 ```
 
 The autorun is skipped after a watchdog reset, in case it is what hung the board. Settings
