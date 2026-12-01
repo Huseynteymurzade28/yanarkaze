@@ -215,7 +215,8 @@ yanarkaze> run greet Ayse > out.txt    -> what it printed, in a file
 
 yeloka is a small language for scripts that need logic, just begun: integers, variables,
 `+ - * / %`, comparisons, `and` / `or` / `not`, `print`, `if` / `else if` / `else` and
-`while`, `#` comments:
+`while`, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
+program, so a loop that never ends is fine:
 
 ```
 let n = 1

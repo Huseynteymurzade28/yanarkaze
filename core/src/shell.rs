@@ -273,6 +273,32 @@ pub(crate) const UNSAVED: &str = " (until reboot; 'save' keeps it)";
 const KEYS_HELP: &str = "Keys: Tab = complete, up/down = history, left/right/Home/End = move,\r\n      \
                          Ctrl+W/U/K = delete word/to start/to end, Ctrl+L = clear, Ctrl+C = cancel\r\n";
 
+/// [`Shell::key_or_timeout_byte`] on just the input, for a command that holds a borrow of
+/// another part of the shell (`yeloka` runs from the file buffer).
+pub(crate) async fn key_or_timeout_in<R: Read>(rx: &mut R, in_menu: bool, ms: u64) -> Option<u8> {
+    let mut buf = [0u8; 8];
+    if in_menu {
+        return match select3(rx.read(&mut buf), Timer::after_millis(ms), BUTTON_SIGNAL.wait()).await {
+            Either3::First(Ok(n)) if n > 0 => Some(buf[0]),
+            Either3::First(_) => {
+                Timer::after_millis(ms).await;
+                None
+            }
+            Either3::Second(()) => None,
+            Either3::Third(_) => Some(0),
+        };
+    }
+    match select(rx.read(&mut buf), Timer::after_millis(ms)).await {
+        Either::First(Ok(n)) if n > 0 => Some(buf[0]),
+        Either::First(_) => {
+            // Disconnected or a read error: still honour the delay.
+            Timer::after_millis(ms).await;
+            None
+        }
+        Either::Second(()) => None,
+    }
+}
+
 /// Shell state. The fun commands live in `fun.rs` as another `impl` block.
 pub struct Shell<S: System, R: Read, W: Write> {
     pub(crate) sys: S,
@@ -393,27 +419,7 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
     /// Like [`Self::key_or_timeout`], but returns the first byte typed. The button, while the
     /// menu runs, reads as `0`.
     pub(crate) async fn key_or_timeout_byte(&mut self, ms: u64) -> Option<u8> {
-        let mut buf = [0u8; 8];
-        if self.in_menu {
-            return match select3(self.rx.read(&mut buf), Timer::after_millis(ms), BUTTON_SIGNAL.wait()).await {
-                Either3::First(Ok(n)) if n > 0 => Some(buf[0]),
-                Either3::First(_) => {
-                    Timer::after_millis(ms).await;
-                    None
-                }
-                Either3::Second(()) => None,
-                Either3::Third(_) => Some(0),
-            };
-        }
-        match select(self.rx.read(&mut buf), Timer::after_millis(ms)).await {
-            Either::First(Ok(n)) if n > 0 => Some(buf[0]),
-            Either::First(_) => {
-                // Disconnected or a read error: still honour the delay.
-                Timer::after_millis(ms).await;
-                None
-            }
-            Either::Second(()) => None,
-        }
+        key_or_timeout_in(&mut self.rx, self.in_menu, ms).await
     }
 
     async fn banner(&mut self) {

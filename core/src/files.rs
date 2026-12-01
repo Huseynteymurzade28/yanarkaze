@@ -171,13 +171,36 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
             out!(self.term, "{name}: not text\r\n");
             return;
         };
-        let (output, result) = crate::yeloka::run(src);
-        for line in output.split_inclusive('\n') {
-            self.term.print(line.strip_suffix('\n').unwrap_or(line)).await;
-            self.term.print("\r\n").await;
-        }
-        if let Err(e) = result {
-            out!(self.term, "{name}: {e}\r\n");
+        use crate::yeloka::{Program, Step};
+        let mut program = Program::new(src);
+        // Every so many steps, and after every line, other tasks get a turn and a key stops
+        // the program (a loop may well never end on its own).
+        let mut steps = 0u32;
+        loop {
+            let check = match program.step() {
+                Ok(Step::Ran) => {
+                    steps += 1;
+                    steps.is_multiple_of(256)
+                }
+                Ok(Step::Printed) => {
+                    self.term.print(program.output()).await;
+                    self.term.print("\r\n").await;
+                    true
+                }
+                Ok(Step::Done) => break,
+                Err(e) => {
+                    out!(self.term, "{name}: {e}\r\n");
+                    break;
+                }
+            };
+            if check {
+                embassy_futures::yield_now().await;
+                if crate::shell::key_or_timeout_in(&mut self.rx, self.in_menu, 0).await.is_some() {
+                    self.menu_stopped |= self.in_menu;
+                    self.term.print("stopped\r\n").await;
+                    break;
+                }
+            }
         }
     }
 

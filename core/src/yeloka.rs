@@ -10,17 +10,38 @@
 //!
 //! So far: integers, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`,
 //! `if` / `else` and `while`. It runs straight from the source text (no syntax tree, so no
-//! heap): a loop jumps back to where its condition starts, a block that is not taken is
-//! skipped by matching braces.
+//! heap), one statement per [`Program::step`], so the shell prints each line as it comes and
+//! a key stops a program that does not end. The blocks it is inside are a small stack: at
+//! the `}` of a loop it jumps back to the condition, a block that is not taken is skipped by
+//! matching braces.
 
 use core::fmt::Write as _;
 
 use heapless::String;
 
 const MAX_VARS: usize = 32;
-/// Statements run before the program is stopped, so `while 1 { }` ends.
-const MAX_STEPS: u32 = 200_000;
-pub const OUTPUT: usize = 2048;
+/// Blocks inside blocks.
+const MAX_DEPTH: usize = 32;
+/// The longest line one `print` makes; the rest is cut off.
+pub const LINE: usize = 128;
+
+/// What a step did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Ran,
+    /// A `print`: its line is in [`Program::output`].
+    Printed,
+    Done,
+}
+
+/// A block the program is inside.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frame {
+    /// A branch of an `if`: when it ends, any `else` after it is skipped.
+    Branch,
+    /// The body of a `while` whose condition starts here: when it ends, it is checked again.
+    Loop(usize),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -28,7 +49,7 @@ pub enum ErrorKind {
     UnknownVariable,
     DivideByZero,
     TooManyVariables,
-    TooLong,
+    TooDeep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,7 +66,7 @@ impl core::fmt::Display for Error {
             ErrorKind::UnknownVariable => "unknown variable (give it a value with let first)",
             ErrorKind::DivideByZero => "division by zero",
             ErrorKind::TooManyVariables => "too many variables (32 at most)",
-            ErrorKind::TooLong => "the program ran too long (stopped after 200000 steps)",
+            ErrorKind::TooDeep => "blocks nested too deep (32 at most)",
         };
         write!(f, "line {}: {what}", self.line)
     }
@@ -67,8 +88,8 @@ struct Interp<'a> {
     src: &'a str,
     pos: usize,
     vars: heapless::Vec<(&'a str, i32), MAX_VARS>,
-    out: String<OUTPUT>,
-    steps: u32,
+    frames: heapless::Vec<Frame, MAX_DEPTH>,
+    out: String<LINE>,
 }
 
 type R<T> = Result<T, ErrorKind>;
@@ -278,110 +299,14 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
-    /// Runs a `{ ... }` block (the `{` is next).
-    fn block(&mut self) -> R<()> {
+    /// Enters a `{ ... }` block (the `{` is next); its statements are the next steps.
+    fn open(&mut self, frame: Frame) -> R<()> {
         self.expect("{")?;
-        loop {
-            self.skip_ends();
-            if self.peek().0 == Tok::Op("}") {
-                self.next();
-                return Ok(());
-            }
-            self.statement()?;
-        }
+        self.frames.push(frame).map_err(|_| ErrorKind::TooDeep)
     }
 
-    fn statement(&mut self) -> R<()> {
-        self.steps += 1;
-        if self.steps > MAX_STEPS {
-            return Err(ErrorKind::TooLong);
-        }
-        match self.next() {
-            Tok::Ident("let") => {
-                let Tok::Ident(name) = self.next() else { return Err(ErrorKind::Syntax) };
-                self.expect("=")?;
-                let v = self.expr()?;
-                self.set(name, v)?;
-            }
-            Tok::Ident("print") => {
-                let mut first = true;
-                loop {
-                    if !first {
-                        let _ = self.out.push(' ');
-                    }
-                    first = false;
-                    if let Tok::Str(s) = self.peek().0 {
-                        self.next();
-                        let _ = self.out.push_str(s);
-                    } else if !matches!(self.peek().0, Tok::End | Tok::Eof | Tok::Op("}")) {
-                        let v = self.expr()?;
-                        let _ = write!(self.out, "{v}");
-                    }
-                    if self.peek().0 != Tok::Op(",") {
-                        break;
-                    }
-                    self.next();
-                }
-                let _ = self.out.push('\n');
-            }
-            Tok::Ident("if") => {
-                let cond = self.expr()?;
-                if cond != 0 {
-                    self.block()?
-                } else {
-                    self.skip_block()?
-                }
-                if self.peek().0 == Tok::Ident("else") {
-                    self.next();
-                    let is_if = self.peek().0 == Tok::Ident("if");
-                    match (cond != 0, is_if) {
-                        (true, true) => {
-                            // `else if ...`: skip the whole chain.
-                            self.next();
-                            self.expr()?;
-                            self.skip_block()?;
-                            while self.peek().0 == Tok::Ident("else") {
-                                self.next();
-                                if self.peek().0 == Tok::Ident("if") {
-                                    self.next();
-                                    self.expr()?;
-                                }
-                                self.skip_block()?;
-                            }
-                        }
-                        (true, false) => self.skip_block()?,
-                        (false, true) => self.statement()?,
-                        (false, false) => self.block()?,
-                    }
-                }
-            }
-            Tok::Ident("while") => {
-                let start = self.pos;
-                loop {
-                    self.pos = start;
-                    if self.expr()? == 0 {
-                        self.skip_block()?;
-                        break;
-                    }
-                    self.block()?;
-                    self.steps += 1;
-                    if self.steps > MAX_STEPS {
-                        return Err(ErrorKind::TooLong);
-                    }
-                }
-            }
-            Tok::Ident(name) => {
-                self.expect("=")?;
-                let v = self.expr()?;
-                if !self.vars.iter().any(|(n, _)| *n == name) {
-                    return Err(ErrorKind::UnknownVariable);
-                }
-                self.set(name, v)?;
-            }
-            Tok::End => {}
-            _ => return Err(ErrorKind::Syntax),
-        }
-        // A statement ends at a newline, `;`, `}` or the end.
+    /// A statement ends at a newline, `;`, `}` or the end.
+    fn end_statement(&mut self) -> R<()> {
         match self.peek().0 {
             Tok::End => {
                 self.next();
@@ -391,35 +316,170 @@ impl<'a> Interp<'a> {
             _ => Err(ErrorKind::Syntax),
         }
     }
+
+    /// After a branch that was taken: skips the `else if ...` / `else` that follow. Their
+    /// conditions are not worked out.
+    fn skip_else_chain(&mut self) -> R<()> {
+        while self.peek().0 == Tok::Ident("else") {
+            self.next();
+            while self.peek().0 != Tok::Op("{") {
+                if matches!(self.next(), Tok::End | Tok::Eof) {
+                    return Err(ErrorKind::Syntax);
+                }
+            }
+            self.skip_block()?;
+        }
+        Ok(())
+    }
+
+    /// The rest of an `if` (its condition is next): enters the branch that is taken, if any.
+    fn if_rest(&mut self) -> R<()> {
+        loop {
+            if self.expr()? != 0 {
+                return self.open(Frame::Branch);
+            }
+            self.skip_block()?;
+            if self.peek().0 != Tok::Ident("else") {
+                return self.end_statement();
+            }
+            self.next();
+            if self.peek().0 != Tok::Ident("if") {
+                return self.open(Frame::Branch);
+            }
+            self.next();
+        }
+    }
+
+    /// Checks a `while`'s condition, which starts at `start`: enters the body, or skips it.
+    fn while_at(&mut self, start: usize) -> R<()> {
+        self.pos = start;
+        if self.expr()? != 0 {
+            self.open(Frame::Loop(start))
+        } else {
+            self.skip_block()?;
+            self.end_statement()
+        }
+    }
+
+    fn step(&mut self) -> R<Step> {
+        self.skip_ends();
+        match self.next() {
+            Tok::Eof if self.frames.is_empty() => {
+                self.pos = self.src.len();
+                return Ok(Step::Done);
+            }
+            Tok::Eof => return Err(ErrorKind::Syntax), // a `{` that is never closed
+            Tok::Op("}") => match self.frames.pop() {
+                None => return Err(ErrorKind::Syntax),
+                Some(Frame::Branch) => {
+                    self.skip_else_chain()?;
+                    self.end_statement()?;
+                }
+                Some(Frame::Loop(start)) => self.while_at(start)?,
+            },
+            Tok::Ident("let") => {
+                let Tok::Ident(name) = self.next() else { return Err(ErrorKind::Syntax) };
+                self.expect("=")?;
+                let v = self.expr()?;
+                self.set(name, v)?;
+                self.end_statement()?;
+            }
+            Tok::Ident("print") => {
+                self.out.clear();
+                let mut first = true;
+                loop {
+                    if !first {
+                        let _ = self.out.push(' ');
+                    }
+                    first = false;
+                    if let Tok::Str(s) = self.peek().0 {
+                        self.next();
+                        // Cut to fit, on a character boundary.
+                        let room = LINE - self.out.len();
+                        let cut = (0..=s.len().min(room)).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+                        let _ = self.out.push_str(&s[..cut]);
+                    } else if !matches!(self.peek().0, Tok::End | Tok::Eof | Tok::Op("}")) {
+                        let v = self.expr()?;
+                        let _ = write!(self.out, "{v}");
+                    }
+                    if self.peek().0 != Tok::Op(",") {
+                        break;
+                    }
+                    self.next();
+                }
+                self.end_statement()?;
+                return Ok(Step::Printed);
+            }
+            Tok::Ident("if") => self.if_rest()?,
+            Tok::Ident("while") => {
+                let start = self.pos;
+                self.while_at(start)?;
+            }
+            Tok::Ident(name) => {
+                self.expect("=")?;
+                let v = self.expr()?;
+                if !self.vars.iter().any(|(n, _)| *n == name) {
+                    return Err(ErrorKind::UnknownVariable);
+                }
+                self.set(name, v)?;
+                self.end_statement()?;
+            }
+            _ => return Err(ErrorKind::Syntax),
+        }
+        Ok(Step::Ran)
+    }
 }
 
-/// Runs a program; what it printed, or where it went wrong (with what it printed so far).
-pub fn run(src: &str) -> (String<OUTPUT>, Result<(), Error>) {
-    let mut it = Interp { src, pos: 0, vars: heapless::Vec::new(), out: String::new(), steps: 0 };
-    let result = loop {
-        it.skip_ends();
-        if it.peek().0 == Tok::Eof {
-            break Ok(());
-        }
-        if let Err(kind) = it.statement() {
-            break Err(Error { kind, line: it.line() });
-        }
-    };
-    (it.out, result)
+/// A program being run, one step at a time, so the caller can print as it goes, let other
+/// tasks run and stop it.
+pub struct Program<'a>(Interp<'a>);
+
+impl<'a> Program<'a> {
+    pub fn new(src: &'a str) -> Self {
+        Program(Interp { src, pos: 0, vars: heapless::Vec::new(), frames: heapless::Vec::new(), out: String::new() })
+    }
+
+    /// Runs one statement (or the check at the top of a loop).
+    pub fn step(&mut self) -> Result<Step, Error> {
+        self.0.step().map_err(|kind| Error { kind, line: self.0.line() })
+    }
+
+    /// What the last `print` printed (without the newline).
+    pub fn output(&self) -> &str {
+        &self.0.out
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn out(src: &str) -> std::string::String {
-        extern crate std;
-        let (out, result) = run(src);
-        assert_eq!(result, Ok(()), "{src}");
-        out.as_str().into()
+    extern crate std;
+    use std::string::String as Out;
+
+    /// Runs a program to the end (or 10000 steps): what it printed, and how it ended.
+    fn run(src: &str) -> (Out, Result<(), Error>) {
+        let mut p = Program::new(src);
+        let mut out = Out::new();
+        for _ in 0..10_000 {
+            match p.step() {
+                Ok(Step::Ran) => {}
+                Ok(Step::Printed) => {
+                    out += p.output();
+                    out.push('\n');
+                }
+                Ok(Step::Done) => return (out, Ok(())),
+                Err(e) => return (out, Err(e)),
+            }
+        }
+        panic!("still running: {src}");
     }
 
-    extern crate std;
+    fn out(src: &str) -> Out {
+        let (out, result) = run(src);
+        assert_eq!(result, Ok(()), "{src}");
+        out
+    }
 
     #[test]
     fn arithmetic_and_precedence() {
@@ -444,7 +504,43 @@ mod tests {
         assert_eq!(run("let a = 1\nprint b").1, Err(Error { kind: ErrorKind::UnknownVariable, line: 2 }));
         assert_eq!(run("print 1 / 0").1.unwrap_err().kind, ErrorKind::DivideByZero);
         assert_eq!(run("let = 3").1.unwrap_err().kind, ErrorKind::Syntax);
-        assert_eq!(run("while 1 { }").1.unwrap_err().kind, ErrorKind::TooLong);
+        assert_eq!(run("if 1 { print 1").1.unwrap_err().kind, ErrorKind::Syntax);
+        assert_eq!(run("print 1 }").1.unwrap_err().kind, ErrorKind::Syntax);
         assert_eq!(run("x = 1").1.unwrap_err().kind, ErrorKind::UnknownVariable);
+    }
+
+    #[test]
+    fn prints_as_it_goes_and_never_has_to_end() {
+        let mut p = Program::new("let i = 0\nwhile 1 {\n  i = i + 1\n  if i % 1000 == 0 { print \"at\", i }\n}");
+        let mut lines = 0;
+        for _ in 0..100_000 {
+            if p.step() == Ok(Step::Printed) {
+                lines += 1;
+                if lines == 3 {
+                    assert_eq!(p.output(), "at 3000");
+                    return;
+                }
+            }
+        }
+        panic!("printed {lines} lines");
+    }
+
+    #[test]
+    fn nesting_and_skipped_branches() {
+        let src = "let i = 0\nwhile i < 3 {\n  let j = 0\n  while j < i { j = j + 1 }\n  if i == 0 { print \"zero\" } else if 1 / 0 { print \"never\" } else { print i, j }\n  i = i + 1\n}\nprint \"end\"";
+        // Skipped while the branch before it is taken, worked out (and failing) once not.
+        let (o, r) = run(src);
+        assert_eq!(r.unwrap_err().kind, ErrorKind::DivideByZero, "{o}");
+        assert_eq!(o, "zero\n");
+        assert_eq!(out(&src.replace("1 / 0", "0")), "zero\n1 1\n2 2\nend\n");
+        let deep = "if 1 { ".repeat(40) + &"} ".repeat(40);
+        assert_eq!(run(&deep).1.unwrap_err().kind, ErrorKind::TooDeep);
+        assert_eq!(out(&("if 1 { ".repeat(30) + "print 7 " + &"} ".repeat(30))), "7\n");
+    }
+
+    #[test]
+    fn long_lines_are_cut() {
+        let long = "x".repeat(300);
+        assert_eq!(out(&std::format!("print \"{long}\"")).len(), LINE + 1);
     }
 }
