@@ -249,7 +249,8 @@ cleared away when it fills up.
 
 Numbers are whole (`7`) or floats (`7.0`, `0.25`). Two whole numbers give a whole number, so
 `7 / 2` is 3; a float on either side gives a float, so `7.0 / 2` is 3.5. A whole float prints
-as `7.0`. `int(x)` cuts a float toward zero, `round(x)` rounds it (`round(2.5)` is 3) and
+as `7.0`. `int(x)` cuts a float toward zero, `round(x)` rounds it (`round(2.5)` is 3), `round(x, digits)` to so many decimals
+(`round(50.387, 1)` is 50.4) and
 `float(x)` makes a whole number a float. Where the shell needs a whole number (`sleep`,
 `gpio`, ...), a float is rounded.
 
@@ -281,7 +282,7 @@ oled("temp", temp(), "C")
 # logger.ylk: the room, once a minute, into a file and on the display.
 # 'autorun logger; save' and the board does it on its own from then on.
 while 1 {
-    let line = "t=" + room_temp() + " h=" + humidity()
+    let line = "t=" + round(room_temp(), 1) + " h=" + round(humidity(), 1)
     append("room.txt", line)
     oled(line)
     sleep(60000)

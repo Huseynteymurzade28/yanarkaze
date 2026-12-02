@@ -93,6 +93,8 @@ pub enum ErrorKind {
     WrongArgumentCount,
     /// A string where a number is needed.
     NotANumber,
+    /// `round`'s digits are not 0 to 6.
+    BadDigits,
     /// The strings made by joining do not fit in [`STRINGS`], even after the ones no longer
     /// used have gone.
     StringsFull,
@@ -126,6 +128,7 @@ impl core::fmt::Display for Error {
             ErrorKind::BreakOutside => "break or continue outside a loop",
             ErrorKind::WrongArgumentCount => "wrong number of arguments for this function",
             ErrorKind::NotANumber => "a string where a number is needed",
+            ErrorKind::BadDigits => "round(x, digits): digits must be 0 to 6",
             ErrorKind::StringsFull => "out of room for strings (1024 bytes for joined text)",
             ErrorKind::Pending | ErrorKind::Entered => "a call is waiting",
         };
@@ -1115,9 +1118,13 @@ fn arith(op: &str, l: Value, r: Value) -> R<Value> {
 }
 
 /// The calls the language answers itself, unless a `fn` has the name: `int(x)` cuts a
-/// float toward zero, `round(x)` rounds it (halves away from zero), `float(x)` makes a
-/// whole number a float. `None` for any other name.
+/// float toward zero, `round(x)` rounds it (halves away from zero), `round(x, digits)` to
+/// that many decimals, as a float (`round(50.387, 1)` is 50.4), `float(x)` makes a whole
+/// number a float. `None` for any other name.
 fn builtin(name: &str, args: &[Value]) -> Option<R<Value>> {
+    if let ("round", [x, digits]) = (name, args) {
+        return Some(round_to(*x, *digits));
+    }
     let f: fn(Num) -> Value = match name {
         "int" => |n| match n {
             Num::Int(n) => Value::Int(n),
@@ -1137,6 +1144,17 @@ fn builtin(name: &str, args: &[Value]) -> Option<R<Value>> {
         [v] => v.num().map(f),
         _ => Err(ErrorKind::WrongArgumentCount),
     })
+}
+
+/// `round(x, digits)`.
+fn round_to(x: Value, digits: Value) -> R<Value> {
+    let Num::Int(digits @ 0..=6) = digits.num()? else { return Err(ErrorKind::BadDigits) };
+    let scale = 10i32.pow(digits as u32) as f32;
+    let y = x.float()? * scale;
+    // From 2^23 on, an f32 has no decimals left to round away.
+    let rounded =
+        if y.abs() >= 8_388_608.0 || y.is_nan() { y } else { (if y < 0.0 { y - 0.5 } else { y + 0.5 }) as i32 as f32 };
+    Ok(Value::Float(rounded / scale))
 }
 
 /// A float as `print` shows it: as short as it can be and still read back the same, and
@@ -1417,6 +1435,14 @@ mod tests {
         assert_eq!(out("print int(3.9), int(-3.9), int(5), round(2.5), round(-2.5), round(2.4)"), "3 -3 5 3 -3 2\n");
         assert_eq!(out("print float(7), float(7) / 2, float(1.5)"), "7.0 3.5 1.5\n");
         assert_eq!(run("print int(1, 2)").1.unwrap_err().kind, ErrorKind::WrongArgumentCount);
+        // To so many decimals, as a float.
+        let src = "print round(50.387695, 1), round(1001.8378, 2), round(-2.25, 1), round(7, 2), round(2.5, 0), round(3.14159, 4)";
+        assert_eq!(out(src), "50.4 1001.84 -2.3 7.0 3.0 3.1416\n");
+        assert_eq!(out("print round(\"x\" + 1 == \"x1\", 1)"), "1.0\n");
+        assert_eq!(run("print round(1.5, 7)").1.unwrap_err().kind, ErrorKind::BadDigits);
+        assert_eq!(run("print round(1.5, -1)").1.unwrap_err().kind, ErrorKind::BadDigits);
+        assert_eq!(run("print round(1.5, 1.0)").1.unwrap_err().kind, ErrorKind::BadDigits);
+        assert_eq!(run("print round(1.5, 1, 2)").1.unwrap_err().kind, ErrorKind::WrongArgumentCount);
         assert_eq!(run("print round(\"a\")").1.unwrap_err().kind, ErrorKind::NotANumber);
         // A `fn` of the same name comes first.
         assert_eq!(out("fn round(x) { return 42 }\nprint round(1.5)"), "42\n");
