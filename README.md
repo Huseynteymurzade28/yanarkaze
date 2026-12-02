@@ -215,7 +215,7 @@ yanarkaze> run greet Ayse > out.txt    -> what it printed, in a file
 
 yeloka is a small language for scripts that need logic, just begun: integers, floats and
 strings, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`, `if` / `else if` / `else` and
-`while`, functions, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
+`while` (with `break` and `continue`), functions, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
 program, so a loop that never ends is fine. Its files end in `.ylk`. It reaches the hardware
 through calls:
 

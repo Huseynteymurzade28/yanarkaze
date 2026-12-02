@@ -11,7 +11,7 @@
 //! ```
 //!
 //! So far: integers, floats and strings, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`,
-//! `if` / `else`, `while`, functions (`fn sq(x) { return x * x }`) and calls like
+//! `if` / `else`, `while` with `break` / `continue`, functions (`fn sq(x) { return x * x }`) and calls like
 //! `sleep(500)` or `temp()`, which the shell answers.
 //!
 //! A `fn` is defined at the top level and can be called from anywhere, before its
@@ -86,6 +86,7 @@ pub enum ErrorKind {
     /// A `fn` inside a block or another `fn`.
     FnNotAtTop,
     ReturnOutside,
+    BreakOutside,
     WrongArgumentCount,
     /// A string where a number is needed.
     NotANumber,
@@ -119,6 +120,7 @@ impl core::fmt::Display for Error {
             ErrorKind::SameFunctionTwice => "a function with this name is already defined",
             ErrorKind::FnNotAtTop => "fn can only be at the top level, outside any block",
             ErrorKind::ReturnOutside => "return outside a function",
+            ErrorKind::BreakOutside => "break or continue outside a loop",
             ErrorKind::WrongArgumentCount => "wrong number of arguments for this function",
             ErrorKind::NotANumber => "a string where a number is needed",
             ErrorKind::StringsFull => "out of room for strings (1024 bytes for joined text)",
@@ -970,6 +972,31 @@ impl<'a> Interp<'a, '_> {
                     }
                 }
             }
+            Tok::Ident(word @ ("break" | "continue")) => {
+                self.end_statement()?;
+                // The innermost loop, if no `fn` call is in the way.
+                let frames = &mut self.p.frames;
+                let Some(i) = frames.iter().rposition(|f| !matches!(f, Frame::Branch)) else {
+                    return Err(ErrorKind::BreakOutside);
+                };
+                let Frame::Loop(at) = frames[i] else { return Err(ErrorKind::BreakOutside) };
+                // Out of the branches it is in, and the loop's body: past as many `}`s.
+                let mut open = frames.len() - i;
+                frames.truncate(i);
+                while open > 0 {
+                    match self.next() {
+                        Tok::Op("{") => open += 1,
+                        Tok::Op("}") => open -= 1,
+                        Tok::Eof => return Err(ErrorKind::Syntax),
+                        _ => {}
+                    }
+                }
+                if word == "continue" {
+                    self.p.pos = at; // the `while`, so its condition is worked out again
+                } else {
+                    self.end_statement()?;
+                }
+            }
             Tok::Ident("let") => {
                 let Tok::Ident(name) = self.next() else { return Err(ErrorKind::Syntax) };
                 self.expect("=")?;
@@ -1426,5 +1453,24 @@ mod tests {
         // both whole.
         let src = "let s = \"ab\" + 1\nlet t = s + \"cd\"\nlet u = t + \"ef\"\nlet i = 0\nwhile i < 300 { let g = \"garbage \" + i; i = i + 1 }\nprint s, t, u";
         assert_eq!(out(src), "ab1 ab1cd ab1cdef\n");
+    }
+
+    #[test]
+    fn break_and_continue() {
+        // From inside branches, out of the innermost loop only.
+        let src = "let i = 0\nwhile 1 {\n  i = i + 1\n  if i % 2 == 0 { continue }\n  if i > 7 {\n    print \"out at\", i\n    break\n  } else { print i }\n}\nprint \"after\"";
+        assert_eq!(out(src), "1\n3\n5\n7\nout at 9\nafter\n");
+        let src = "let a = 0\nwhile a < 3 {\n  a = a + 1\n  let b = 0\n  while 1 { b = b + 1; if b == a { break } }\n  print a, b\n}";
+        assert_eq!(out(src), "1 1\n2 2\n3 3\n");
+        // `continue` checks the condition again.
+        assert_eq!(out("let i = 0\nwhile i < 3 { i = i + 1; continue; print \"never\" }\nprint i"), "3\n");
+        // A loop inside a fn is the fn's own; a fn cannot leave its caller's loop.
+        let src = "fn first_over(n) {\n  let i = 0\n  while 1 { i = i + 1; if i * i > n { break } }\n  return i\n}\nprint first_over(50)";
+        assert_eq!(out(src), "8\n");
+        let kind = |src: &str| run(src).1.unwrap_err().kind;
+        assert_eq!(kind("break"), ErrorKind::BreakOutside);
+        assert_eq!(kind("if 1 { continue }"), ErrorKind::BreakOutside);
+        assert_eq!(kind("fn f() { break }\nwhile 1 { f() }"), ErrorKind::BreakOutside);
+        assert_eq!(kind("while 1 { break 2 }"), ErrorKind::Syntax);
     }
 }
