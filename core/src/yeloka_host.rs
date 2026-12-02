@@ -25,7 +25,7 @@ use crate::hw::parse_pin;
 use crate::platform::{HwError, Pull, System};
 use crate::shell::{Shell, key_or_timeout_in};
 use crate::state::{BUTTON_SIGNAL, GAME_ACTIVE, SAMPLE};
-use crate::yeloka::{Arg, Call, LINE, Step};
+use crate::yeloka::{Arg, Call, LINE, Num, Step, write_float};
 
 /// Why a call could not be answered.
 enum CallError {
@@ -43,7 +43,7 @@ impl From<HwError> for CallError {
     }
 }
 
-const FUNCTIONS: &str = "sleep, gpio, adc, pwm, temp, button, oled";
+const FUNCTIONS: &str = "sleep, gpio, adc, pwm, temp, button, oled, int, float, round";
 
 impl<S: System, R: Read, W: Write> Shell<S, R, W> {
     /// Runs a yeloka program from a file.
@@ -150,17 +150,19 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                 parse_pin(self.sys.pin_style(), self.sys.pin_aliases(), s).ok_or(CallError::Hw(HwError::NoSuchPin))
             }
             Some(&Arg::Int(n)) => u8::try_from(n).map_err(|_| CallError::Hw(HwError::NoSuchPin)),
-            None => Err(CallError::Usage(usage)),
+            Some(Arg::Float(_)) | None => Err(CallError::Usage(usage)),
         }
     }
 
     /// Carries out the call the program is waiting on.
-    async fn yeloka_call(&mut self) -> Result<i32, CallError> {
+    async fn yeloka_call(&mut self) -> Result<Num, CallError> {
         // A copy (a few hundred bytes), so the call can use the whole shell.
         let call: Call = self.bufs.program.call().clone();
         let args = call.args.as_slice();
+        // A number where the shell wants a whole one: a float is rounded.
         let int = |i: usize, usage| match args.get(i) {
             Some(&Arg::Int(v)) => Ok(v),
+            Some(&Arg::Float(x)) => Ok(round(x)),
             _ => Err(CallError::Usage(usage)),
         };
         match call.name.as_str() {
@@ -174,13 +176,13 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                     self.menu_stopped |= self.in_menu;
                     return Err(CallError::Stopped);
                 }
-                Ok(0)
+                Ok(0.into())
             }
             "gpio" => {
                 const USAGE: &str = "gpio(pin) reads it, gpio(pin, 0 or 1) sets it";
                 let pin = self.call_pin(args.first(), USAGE)?;
                 match args.len() {
-                    1 => Ok(self.sys.gpio_read(pin, Pull::None)? as i32),
+                    1 => Ok((self.sys.gpio_read(pin, Pull::None)? as i32).into()),
                     2 => {
                         let high = int(1, USAGE)? != 0;
                         self.sys.gpio_write(pin, high)?;
@@ -190,7 +192,7 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                         } else {
                             self.gpio_levels &= !bit;
                         }
-                        Ok(high as i32)
+                        Ok((high as i32).into())
                     }
                     _ => Err(CallError::Usage(USAGE)),
                 }
@@ -201,24 +203,31 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                 if args.len() != 1 {
                     return Err(CallError::Usage(USAGE));
                 }
-                Ok(self.sys.adc_read(pin).await? as i32)
+                Ok((self.sys.adc_read(pin).await? as i32).into())
             }
             "pwm" => {
                 const USAGE: &str = "pwm(pin, percent) or pwm(pin, percent, hz)";
                 let pin = self.call_pin(args.first(), USAGE)?;
-                let percent = int(1, USAGE)?;
+                // In tenths of a percent, so a float like 12.5 is kept.
+                let permille = match args.get(1) {
+                    Some(&Arg::Float(x)) => round(x * 10.0),
+                    _ => int(1, USAGE)?.saturating_mul(10),
+                };
                 let hz = if args.len() == 3 { int(2, USAGE)? } else { 1000 };
                 if !(2..=3).contains(&args.len()) {
                     return Err(CallError::Usage(USAGE));
                 }
-                if !(0..=100).contains(&percent) || hz <= 0 {
+                if !(0..=1000).contains(&permille) || hz <= 0 {
                     return Err(CallError::Hw(HwError::OutOfRange));
                 }
-                self.sys.pwm_set(pin, hz as u32, percent as u16 * 10)?;
-                Ok(percent)
+                self.sys.pwm_set(pin, hz as u32, permille as u16)?;
+                Ok(match args[1] {
+                    Arg::Float(x) => x.into(),
+                    _ => (permille / 10).into(),
+                })
             }
-            "temp" if args.is_empty() => Ok(round(SAMPLE.lock(|s| s.get()).reading.temp_c)),
-            "button" if args.is_empty() => Ok(BUTTON_SIGNAL.try_take().is_some() as i32),
+            "temp" if args.is_empty() => Ok(SAMPLE.lock(|s| s.get()).reading.temp_c.into()),
+            "button" if args.is_empty() => Ok((BUTTON_SIGNAL.try_take().is_some() as i32).into()),
             "temp" => Err(CallError::Usage("temp()")),
             "button" => Err(CallError::Usage("button()")),
             "oled" => {
@@ -227,15 +236,20 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                     if i > 0 {
                         let _ = text.push(' ');
                     }
-                    let _ = match arg {
-                        Arg::Int(v) => write!(text, "{v}"),
-                        Arg::Str(s) => text.push_str(s).map_err(|_| core::fmt::Error),
-                    };
+                    match arg {
+                        Arg::Int(v) => {
+                            let _ = write!(text, "{v}");
+                        }
+                        Arg::Float(x) => write_float(&mut text, *x),
+                        Arg::Str(s) => {
+                            let _ = text.push_str(s);
+                        }
+                    }
                 }
                 self.oled.clear();
                 self.oled.text_fit(&text);
                 self.oled_flush().await?;
-                Ok(0)
+                Ok(0.into())
             }
             _ => Err(CallError::Unknown),
         }

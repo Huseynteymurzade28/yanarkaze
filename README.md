@@ -213,9 +213,8 @@ yanarkaze> autorun greet world; save   -> runs at every boot
 yanarkaze> run greet Ayse > out.txt    -> what it printed, in a file
 ```
 
-yeloka is a small language for scripts that need logic, just begun: integers and strings,
-variables,
-`+ - * / %`, comparisons, `and` / `or` / `not`, `print`, `if` / `else if` / `else` and
+yeloka is a small language for scripts that need logic, just begun: integers, floats and
+strings, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`, `if` / `else if` / `else` and
 `while`, functions, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
 program, so a loop that never ends is fine. Its files end in `.ylk`. It reaches the hardware
 through calls:
@@ -226,13 +225,19 @@ through calls:
 | `gpio(pin)`                | reads a pin: 0 or 1                                        |
 | `gpio(pin, v)`             | sets a pin low (0) or high (anything else)                 |
 | `adc(pin)`                 | the voltage on a pin, in mV                                |
-| `pwm(pin, percent[, hz])`  | PWM, 0-100 % (1000 Hz unless given)                        |
-| `temp()`                   | the chip's temperature, whole degrees C                    |
+| `pwm(pin, percent[, hz])`  | PWM, 0-100 % (1000 Hz unless given; 12.5 % works too)      |
+| `temp()`                   | the chip's temperature in degrees C, a float (23.4)        |
 | `button()`                 | 1 if the button was pressed since it was last asked        |
 | `oled(...)`                | shows its arguments on the display, joined like `print`    |
 
 A pin is its name in quotes (`"PA5"`, `"GP16"`, `"A0"`) or its number. Strings can be kept
 in variables, passed around and compared with `==` / `!=`: `let led = "D2"`.
+
+Numbers are whole (`7`) or floats (`7.0`, `0.25`). Two whole numbers give a whole number, so
+`7 / 2` is 3; a float on either side gives a float, so `7.0 / 2` is 3.5. A whole float prints
+as `7.0`. `int(x)` cuts a float toward zero, `round(x)` rounds it (`round(2.5)` is 3) and
+`float(x)` makes a whole number a float. Where the shell needs a whole number (`sleep`,
+`gpio`, ...), a float is rounded.
 
 Functions are defined with `fn`, at the top level, and can be called before their
 definition. Their parameters and `let`s are their own; the top level's variables can be read

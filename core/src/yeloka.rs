@@ -10,13 +10,17 @@
 //! }
 //! ```
 //!
-//! So far: integers and strings, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`,
+//! So far: integers, floats and strings, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`,
 //! `if` / `else`, `while`, functions (`fn sq(x) { return x * x }`) and calls like
 //! `sleep(500)` or `temp()`, which the shell answers.
 //!
 //! A `fn` is defined at the top level and can be called from anywhere, before its
 //! definition too. Its parameters and `let`s are its own; it can read and change the top
 //! level's variables, not another `fn`'s. Without a `return` it returns 0.
+//!
+//! Two whole numbers make a whole number (`7 / 2` is 3), a float on either side a float
+//! (`7.0 / 2` is 3.5; a literal with a dot is a float). `int`, `round` and `float` convert;
+//! the language answers them itself.
 //!
 //! Strings can be kept in variables, passed to calls and printed, and compared with `==` and
 //! `!=`, so a pin can have a name: `let led = "D2"`. They do no arithmetic.
@@ -136,28 +140,69 @@ pub struct Call {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Arg {
     Int(i32),
+    Float(f32),
     Str(String<ARG>),
 }
 
-/// A value: a number, or a string (where its text is in the source: strings are only ever
-/// written in the program, so they need no room of their own).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A number the shell gives back for a call: [`Program::reply`] takes either kind.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Num {
+    Int(i32),
+    Float(f32),
+}
+
+impl From<i32> for Num {
+    fn from(n: i32) -> Self {
+        Num::Int(n)
+    }
+}
+
+impl From<f32> for Num {
+    fn from(x: f32) -> Self {
+        Num::Float(x)
+    }
+}
+
+/// A value: a whole number, a float, or a string (where its text is in the source: strings
+/// are only ever written in the program, so they need no room of their own).
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Value {
     Int(i32),
+    Float(f32),
     Str(usize, usize),
 }
 
 impl Value {
-    fn int(self) -> R<i32> {
+    fn num(self) -> R<Num> {
         match self {
-            Value::Int(n) => Ok(n),
+            Value::Int(n) => Ok(Num::Int(n)),
+            Value::Float(x) => Ok(Num::Float(x)),
             Value::Str(..) => Err(ErrorKind::NotANumber),
         }
     }
 
+    fn float(self) -> R<f32> {
+        Ok(match self.num()? {
+            Num::Int(n) => n as f32,
+            Num::Float(x) => x,
+        })
+    }
+
     /// As a condition: a number other than 0 is true.
     fn truth(self) -> R<bool> {
-        Ok(self.int()? != 0)
+        Ok(match self.num()? {
+            Num::Int(n) => n != 0,
+            Num::Float(x) => x != 0.0,
+        })
+    }
+}
+
+impl From<Num> for Value {
+    fn from(n: Num) -> Self {
+        match n {
+            Num::Int(n) => Value::Int(n),
+            Num::Float(x) => Value::Float(x),
+        }
     }
 }
 
@@ -199,6 +244,7 @@ struct FnDef {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Tok<'a> {
     Num(i32),
+    Float(f32),
     Ident(&'a str),
     Str(&'a str),
     /// One or two characters: `+`, `==`, `{`, ...
@@ -316,8 +362,8 @@ impl Program {
     }
 
     /// The result of the call a [`Step::Call`] asked for.
-    pub fn reply(&mut self, value: i32) {
-        let _ = self.replies.push(Value::Int(value)); // there is room: `reply_slot` checked
+    pub fn reply(&mut self, value: impl Into<Num>) {
+        let _ = self.replies.push(value.into().into()); // there is room: `reply_slot` checked
     }
 
     /// The 1-based source line the program is at (for the caller's own errors, about a call).
@@ -361,6 +407,14 @@ impl<'a> Interp<'a, '_> {
             b'0'..=b'9' => {
                 while i < b.len() && b[i].is_ascii_digit() {
                     i += 1;
+                }
+                // A dot with a digit after it makes a float: `2.5`, `7.0`.
+                if i + 1 < b.len() && b[i] == b'.' && b[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < b.len() && b[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    return (Tok::Float(self.src[start..i].parse().unwrap_or(f32::INFINITY)), i);
                 }
                 (Tok::Num(self.src[start..i].parse().unwrap_or(i32::MAX)), i)
             }
@@ -454,14 +508,21 @@ impl<'a> Interp<'a, '_> {
             };
             return Ok(Value::from(same == (op == "==")));
         }
-        let (l, r) = (l.int()?, r.int()?);
+        // Two whole numbers compare as they are, a float with anything as floats.
+        let order = match (l.num()?, r.num()?) {
+            (Num::Int(l), Num::Int(r)) => l.partial_cmp(&r),
+            _ => l.float()?.partial_cmp(&r.float()?),
+        };
+        // NaN is in no order with anything: only `!=` is true for it.
+        let Some(order) = order else { return Ok(Value::from(op == "!=")) };
+        use core::cmp::Ordering::*;
         Ok(Value::from(match op {
-            "==" => l == r,
-            "!=" => l != r,
-            "<" => l < r,
-            "<=" => l <= r,
-            ">" => l > r,
-            _ => l >= r,
+            "==" => order == Equal,
+            "!=" => order != Equal,
+            "<" => order == Less,
+            "<=" => order != Greater,
+            ">" => order == Greater,
+            _ => order != Less,
         }))
     }
 
@@ -473,8 +534,8 @@ impl<'a> Interp<'a, '_> {
                 _ => return Ok(v),
             };
             self.next();
-            let (l, r) = (v.int()?, self.product()?.int()?);
-            v = Value::Int(if op == "+" { l.wrapping_add(r) } else { l.wrapping_sub(r) });
+            let r = self.product()?;
+            v = arith(op, v, r)?;
         }
     }
 
@@ -486,23 +547,22 @@ impl<'a> Interp<'a, '_> {
                 _ => return Ok(v),
             };
             self.next();
-            let (l, r) = (v.int()?, self.unary()?.int()?);
-            v = Value::Int(match op {
-                "*" => l.wrapping_mul(r),
-                _ if r == 0 => return Err(ErrorKind::DivideByZero),
-                "/" => l.wrapping_div(r),
-                _ => l.wrapping_rem(r),
-            });
+            let r = self.unary()?;
+            v = arith(op, v, r)?;
         }
     }
 
     fn unary(&mut self) -> R<Value> {
         if self.peek().0 == Tok::Op("-") {
             self.next();
-            return Ok(Value::Int(self.unary()?.int()?.wrapping_neg()));
+            return Ok(match self.unary()?.num()? {
+                Num::Int(n) => Value::Int(n.wrapping_neg()),
+                Num::Float(x) => Value::Float(-x),
+            });
         }
         match self.next() {
             Tok::Num(n) => Ok(Value::Int(n)),
+            Tok::Float(x) => Ok(Value::Float(x)),
             Tok::Str(s) => {
                 let start = self.offset(s);
                 Ok(Value::Str(start, start + s.len()))
@@ -539,16 +599,23 @@ impl<'a> Interp<'a, '_> {
             }
         }
         self.expect(")")?;
+        let user = self.p.fns.iter().position(|f| &self.src[f.name.0..f.name.1] == name);
+        if user.is_none()
+            && let Some(v) = builtin(name, &args)
+        {
+            return v;
+        }
         if let Some(v) = self.reply_slot()? {
             return Ok(v);
         }
-        if let Some(f) = self.p.fns.iter().position(|f| &self.src[f.name.0..f.name.1] == name) {
+        if let Some(f) = user {
             return self.enter(f, &args);
         }
         let args = args
             .iter()
             .map(|&v| match v {
                 Value::Int(n) => Arg::Int(n),
+                Value::Float(x) => Arg::Float(x),
                 Value::Str(a, b) => Arg::Str(cut(&self.src[a..b])),
             })
             .collect();
@@ -813,6 +880,7 @@ impl<'a> Interp<'a, '_> {
                             Value::Int(n) => {
                                 let _ = write!(self.p.out, "{n}");
                             }
+                            Value::Float(x) => write_float(&mut self.p.out, x),
                             Value::Str(a, b) => {
                                 let s = &self.src[a..b];
                                 let room = LINE - self.p.out.len();
@@ -854,6 +922,67 @@ impl<'a> Interp<'a, '_> {
     }
 }
 
+/// `+ - * / %` on two numbers: whole numbers give a whole number (`7 / 2` is 3), a float
+/// on either side a float (`7.0 / 2` is 3.5).
+fn arith(op: &str, l: Value, r: Value) -> R<Value> {
+    Ok(match (l.num()?, r.num()?) {
+        (Num::Int(l), Num::Int(r)) => Value::Int(match op {
+            "+" => l.wrapping_add(r),
+            "-" => l.wrapping_sub(r),
+            "*" => l.wrapping_mul(r),
+            _ if r == 0 => return Err(ErrorKind::DivideByZero),
+            "/" => l.wrapping_div(r),
+            _ => l.wrapping_rem(r),
+        }),
+        _ => {
+            let (l, r) = (l.float()?, r.float()?);
+            Value::Float(match op {
+                "+" => l + r,
+                "-" => l - r,
+                "*" => l * r,
+                _ if r == 0.0 => return Err(ErrorKind::DivideByZero),
+                "/" => l / r,
+                _ => l % r,
+            })
+        }
+    })
+}
+
+/// The calls the language answers itself, unless a `fn` has the name: `int(x)` cuts a
+/// float toward zero, `round(x)` rounds it (halves away from zero), `float(x)` makes a
+/// whole number a float. `None` for any other name.
+fn builtin(name: &str, args: &[Value]) -> Option<R<Value>> {
+    let f: fn(Num) -> Value = match name {
+        "int" => |n| match n {
+            Num::Int(n) => Value::Int(n),
+            Num::Float(x) => Value::Int(x as i32),
+        },
+        "round" => |n| match n {
+            Num::Int(n) => Value::Int(n),
+            Num::Float(x) => Value::Int(if x < 0.0 { x - 0.5 } else { x + 0.5 } as i32),
+        },
+        "float" => |n| match n {
+            Num::Int(n) => Value::Float(n as f32),
+            Num::Float(x) => Value::Float(x),
+        },
+        _ => return None,
+    };
+    Some(match args {
+        [v] => v.num().map(f),
+        _ => Err(ErrorKind::WrongArgumentCount),
+    })
+}
+
+/// A float as `print` shows it: as short as it can be and still read back the same, and
+/// with a `.0` if it is whole, so it never looks like an int (`3.5`, `0.1`, `7.0`).
+pub fn write_float<const N: usize>(out: &mut String<N>, x: f32) {
+    let start = out.len();
+    let _ = write!(out, "{x}");
+    if out[start..].bytes().all(|c| c.is_ascii_digit() || c == b'-') {
+        let _ = out.push_str(".0");
+    }
+}
+
 /// The longest start of `s` that fits in `n` bytes, on a character boundary.
 fn floor_char(s: &str, n: usize) -> usize {
     (0..=s.len().min(n)).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0)
@@ -875,7 +1004,7 @@ mod tests {
 
     /// Runs a program to the end (or 10000 steps): what it printed, and how it ended. Calls
     /// are answered by `host`, which also writes them to the output.
-    fn run_with(src: &str, mut host: impl FnMut(&Call) -> i32) -> (Out, Result<(), Error>) {
+    fn run_with<T: Into<Num>>(src: &str, mut host: impl FnMut(&Call) -> T) -> (Out, Result<(), Error>) {
         let mut p = Program::new();
         let mut out = Out::new();
         for _ in 0..10_000 {
@@ -897,7 +1026,7 @@ mod tests {
     }
 
     fn run(src: &str) -> (Out, Result<(), Error>) {
-        run_with(src, |c| panic!("unexpected call {c:?}"))
+        run_with(src, |c| -> i32 { panic!("unexpected call {c:?}") })
     }
 
     fn out(src: &str) -> Out {
@@ -1096,5 +1225,47 @@ mod tests {
         });
         assert_eq!(r, Ok(()));
         assert_eq!(seen[0].as_slice(), [Arg::Str(cut("D2")), Arg::Int(1)].as_slice());
+    }
+
+    #[test]
+    fn floats() {
+        // Whole numbers stay whole; a dot makes a float, and a float on either side of an
+        // operator makes the result one.
+        assert_eq!(out("print 7 / 2, 7.0 / 2, 7 / 2.0, 1.5 + 1, 2 * 0.25, 7.5 % 2"), "3 3.5 3.5 2.5 0.5 1.5\n");
+        // A whole float prints with `.0`, so it never looks like an int.
+        assert_eq!(out("print 7.0, 0.1, -2.5, 3.0 * 2, -(1.25), 100000.0"), "7.0 0.1 -2.5 6.0 -1.25 100000.0\n");
+        // Comparisons work across both kinds; 0.0 is false.
+        assert_eq!(out("print 1 == 1.0, 2 < 2.5, 3.5 >= 4, 0.1 + 0.2 > 0.3 or 1"), "1 1 0 1\n");
+        assert_eq!(out("if 0.0 { print 1 } else if 0.5 { print 2 }"), "2\n");
+        // Floats in variables and functions.
+        let src = "fn area(r) { return 3.14159 * r * r }\nlet a = area(2)\nprint a > 12.56 and a < 12.57, int(a)";
+        assert_eq!(out(src), "1 12\n");
+        assert_eq!(run("print 1.0 / 0").1.unwrap_err().kind, ErrorKind::DivideByZero);
+        assert_eq!(run("print 2.5 + \"x\"").1.unwrap_err().kind, ErrorKind::NotANumber);
+        // `7.` is not a float: the dot needs a digit after it.
+        assert_eq!(run("print 7.").1.unwrap_err().kind, ErrorKind::Syntax);
+    }
+
+    #[test]
+    fn conversions() {
+        assert_eq!(out("print int(3.9), int(-3.9), int(5), round(2.5), round(-2.5), round(2.4)"), "3 -3 5 3 -3 2\n");
+        assert_eq!(out("print float(7), float(7) / 2, float(1.5)"), "7.0 3.5 1.5\n");
+        assert_eq!(run("print int(1, 2)").1.unwrap_err().kind, ErrorKind::WrongArgumentCount);
+        assert_eq!(run("print round(\"a\")").1.unwrap_err().kind, ErrorKind::NotANumber);
+        // A `fn` of the same name comes first.
+        assert_eq!(out("fn round(x) { return 42 }\nprint round(1.5)"), "42\n");
+    }
+
+    #[test]
+    fn floats_and_the_shell() {
+        // The shell can reply with a float (temp), and is given floats as they are.
+        let mut seen = Vec::new();
+        let (o, r) = run_with("let t = temp()\nprint t, round(t)\npwm(\"D3\", t * 2)", |c| {
+            seen.push(c.clone());
+            if c.name == "temp" { Num::Float(23.4) } else { Num::Int(0) }
+        });
+        assert_eq!(r, Ok(()));
+        assert_eq!(o, "23.4 23\n");
+        assert_eq!(seen[1].args.as_slice(), [Arg::Str(cut("D3")), Arg::Float(46.8)].as_slice());
     }
 }
