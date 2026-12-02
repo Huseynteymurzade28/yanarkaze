@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Talks to a yanarkaze board over its serial console, from the PC.
 
-    tools/yanarkaze.py send <file> [--as NAME] [--run] [--port PORT] [--baud N]
+    tools/yanarkaze.py send <file> [--as NAME] [--run]
+    tools/yanarkaze.py get <file> [-o OUT]
+    tools/yanarkaze.py ls
+    (each also takes [--port PORT] [--baud N])
 
 send   puts a file on the board (in ember: the NUCLEO and the simulator have files), so a
        .ylk or .ynk can be written in any editor on the PC. --as gives it another name on
        the board; --run runs it afterwards and shows what it prints (Ctrl+C stops it).
+get    brings a file from the board, byte for byte (a log, say), into the current folder
+       or OUT; -o - writes it to the terminal.
+ls     the files on the board.
 
 The port is found by itself when there is one board plugged in (/dev/ttyACM*, /dev/ttyUSB*,
 /dev/cu.usbmodem*); --port picks one. Needs only Python's standard library (Linux, macOS).
 
 The board's `recv <file> <size> <crc32>` takes the file as hex after it says `ready`, so no
-terminal setting between can change a byte, and keeps it only if its CRC-32 matches.
+terminal setting between can change a byte, and keeps it only if its CRC-32 matches. Its
+`hex <file>` gives one back the same way: `size <n> crc <crc32>`, then the bytes as hex.
 """
 
 import argparse
@@ -106,6 +113,30 @@ def send(link, data, name):
     return result
 
 
+def command(link, line, timeout=10.0):
+    """Runs a command line on the board; returns the lines it printed."""
+    link.prompt()
+    link.write(line.encode() + b"\r")
+    mark, before = link.wait_for(PROMPT, timeout=timeout)
+    if mark is None:
+        raise TimeoutError(f"no prompt after '{line}'")
+    lines = before.decode(errors="replace").replace("\r", "").split("\n")
+    return [l for l in lines[1:] if l.strip()]  # the first is the command line's echo
+
+
+def get(link, name):
+    """The bytes of file `name` on the board."""
+    lines = command(link, f"hex {name}")
+    head = re.fullmatch(r"size (\d+) crc ([0-9a-f]{8})", lines[0].strip()) if lines else None
+    if head is None:
+        raise RuntimeError(lines[-1].strip() if lines else "the board did not answer hex")
+    data = bytes.fromhex("".join(l.strip() for l in lines[1:]))
+    size, crc = int(head[1]), int(head[2], 16)
+    if len(data) != size or zlib.crc32(data) != crc:
+        raise RuntimeError("the file came damaged (size or checksum wrong); try again")
+    return data
+
+
 def run(link, name):
     """Runs `name` on the board, showing what it prints until the prompt comes back."""
     link.write(f"run {name}\r".encode())
@@ -154,32 +185,53 @@ def main():
     p.add_argument("file")
     p.add_argument("--as", dest="name", help="its name on the board (default: the file's own)")
     p.add_argument("--run", action="store_true", help="run it afterwards, showing what it prints")
-    p.add_argument("--port", help="the serial port (found by itself when there is one)")
-    p.add_argument("--baud", type=int, default=115200)
+    g = sub.add_parser("get", help="bring a file from the board")
+    g.add_argument("file")
+    g.add_argument("-o", dest="out", help="where to put it (default: its name, here; - for the terminal)")
+    sub.add_parser("ls", help="the files on the board")
+    for p in sub.choices.values():
+        p.add_argument("--port", help="the serial port (found by itself when there is one)")
+        p.add_argument("--baud", type=int, default=115200)
     args = parser.parse_args()
+    what = args.command
 
-    try:
-        with open(args.file, "rb") as f:
-            data = f.read()
-    except OSError as e:
-        sys.exit(f"send: {args.file}: {e.strerror}")
-    name = args.name or os.path.basename(args.file)
+    if what == "send":
+        try:
+            with open(args.file, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            sys.exit(f"send: {args.file}: {e.strerror}")
+        name = args.name or os.path.basename(args.file)
     port = args.port or find_port()
     try:
         fd = open_port(port, args.baud)
     except OSError as e:
-        sys.exit(f"send: {port}: {e.strerror}")
+        sys.exit(f"{what}: {port}: {e.strerror}")
     except termios.error:
-        sys.exit(f"send: {port}: not a serial port")
+        sys.exit(f"{what}: {port}: not a serial port")
     except AttributeError:
-        sys.exit(f"send: {args.baud} is not a baud rate this system knows")
+        sys.exit(f"{what}: {args.baud} is not a baud rate this system knows")
     link = Link(fd, fd)
     try:
-        print(send(link, data, name), flush=True)
-        if args.run:
-            run(link, name)
+        if what == "send":
+            print(send(link, data, name), flush=True)
+            if args.run:
+                run(link, name)
+        elif what == "get":
+            data = get(link, args.file)
+            out = args.out or os.path.basename(args.file)
+            if out == "-":
+                sys.stdout.buffer.write(data)
+            else:
+                with open(out, "wb") as f:
+                    f.write(data)
+                print(f"got {args.file}: {len(data)} bytes -> {out}")
+        else:
+            print("\n".join(command(link, "ls")))
     except (RuntimeError, TimeoutError, ConnectionError) as e:
-        sys.exit(f"send: {e}")
+        sys.exit(f"{what}: {e}")
+    except OSError as e:  # after those two, which are OSErrors too
+        sys.exit(f"{what}: {e.filename}: {e.strerror}")
     finally:
         os.close(fd)
 

@@ -1,4 +1,4 @@
-//! The file commands (`ls`, `cat`, `rm`, `mv`, `df`, `recv`) and `>` / `>>` redirection, on
+//! The file commands (`ls`, `cat`, `rm`, `mv`, `df`, `recv`, `hex`) and `>` / `>>` redirection, on
 //! ember.
 
 use embassy_futures::select::{Either, select};
@@ -104,6 +104,39 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
         }
         if !any {
             self.term.print("usage: cat <file>...\r\n").await;
+        }
+    }
+
+    /// `hex <file>`: the file as hex, for the PC (`tools/yanarkaze.py get`) or a look at a
+    /// binary file: `size <n> crc <crc32>`, then 32 bytes a line.
+    pub(crate) async fn cmd_hex(&mut self, name: Option<&str>) {
+        let Some(name) = name else {
+            self.term.print("usage: hex <file>   (tools/yanarkaze.py get takes it to the PC)\r\n").await;
+            return;
+        };
+        let read = match ember(&mut self.sys) {
+            Ok(mut fs) => fs.read(name, &mut self.bufs.file).await,
+            Err(e) => Err(e),
+        };
+        let n = match read {
+            Ok(n) => n,
+            Err(e) => {
+                out!(self.term, "{name}: {e}\r\n");
+                return;
+            }
+        };
+        out!(self.term, "size {n} crc {:08x}\r\n", crc32(&self.bufs.file[..n]));
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        for i in (0..n).step_by(32) {
+            let mut line = [0u8; 66];
+            let bytes = &self.bufs.file[i..n.min(i + 32)];
+            for (j, &b) in bytes.iter().enumerate() {
+                line[2 * j] = DIGITS[(b >> 4) as usize];
+                line[2 * j + 1] = DIGITS[(b & 15) as usize];
+            }
+            let len = 2 * bytes.len();
+            line[len..len + 2].copy_from_slice(b"\r\n");
+            self.term.write_bytes(&line[..len + 2]).await;
         }
     }
 
