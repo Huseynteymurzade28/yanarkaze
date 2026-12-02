@@ -123,7 +123,7 @@ pub(crate) const FILE_COMMANDS: &[Command] = &[
         "<file>",
         "run a yeloka program (.ylk): let, print, if/else, while, fn, floats, sleep(), gpio(), ...",
     ),
-    cmd("run", "<file> [args]", "run a script: a command per line, # comments, $1..$9 (or just: boot)"),
+    cmd("run", "<file> [args]", "run a script: a command per line, # comments, $1..$9 (or just: boot); or a .ylk"),
 ];
 
 pub(crate) const FUN_COMMANDS: &[Command] = &[
@@ -328,6 +328,8 @@ pub struct Shell<S: System, R: Read, W: Write> {
     pub(crate) log_due: Option<Instant>,
     pub(crate) log_since_boot: bool,
     pub(crate) log_room: Option<crate::env::Found>,
+    /// The room sensor a yeloka program reads, once found.
+    pub(crate) yeloka_room: Option<crate::env::Found>,
     /// Big buffers, in a static rather than in the futures of the commands that use them.
     pub(crate) bufs: &'static mut Bufs,
     /// Deep sleeps since boot, and the seconds spent in them.
@@ -400,6 +402,7 @@ pub async fn run<S: System, R: Read, W: Write>(sys: S, rx: R, tx: W, spawner: Sp
         log_due: None,
         log_since_boot: false,
         log_room: None,
+        yeloka_room: None,
         sleeps: 0,
         sleep_secs: 0,
         bufs,
@@ -653,8 +656,10 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
             Ok(mut fs) => fs.list().await.unwrap_or_default(),
             Err(_) => heapless::Vec::new(),
         };
-        for f in scripts.iter().filter(|f| f.name.ends_with(crate::script::EXTENSION)).take(4) {
-            let stem = &f.name[..f.name.len() - crate::script::EXTENSION.len()];
+        let runnable =
+            |name: &str| name.ends_with(crate::script::EXTENSION) || name.ends_with(crate::yeloka::EXTENSION);
+        for f in scripts.iter().filter(|f| runnable(&f.name)).take(4) {
+            let stem = &f.name[..f.name.len() - 4]; // .ynk and .ylk alike
             let mut label = Label::new();
             let mut cmd = Line::new();
             let _ = write!(label, "> {}", stem.get(..14).unwrap_or(stem));

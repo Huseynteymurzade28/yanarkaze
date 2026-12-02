@@ -51,6 +51,8 @@ use core::fmt::Write as _;
 
 use heapless::String;
 
+/// The file name ending of yeloka programs; `blink` runs `blink.ylk`.
+pub const EXTENSION: &str = ".ylk";
 /// Variables, all functions' together.
 const MAX_VARS: usize = 128;
 /// Blocks inside blocks, and calls to `fn`s inside calls.
@@ -65,8 +67,9 @@ const MAX_FNS: usize = 16;
 pub const MAX_ARGS: usize = 4;
 /// The longest line one `print` makes; the rest is cut off.
 pub const LINE: usize = 128;
-/// The longest string given to the shell in a call; the rest is cut off.
-pub const ARG: usize = 64;
+/// The longest string given to the shell in a call (a line for a file, say); the rest is
+/// cut off.
+pub const ARG: usize = LINE;
 /// The room for strings made by joining (`"temp: " + t`), all of them together.
 pub const STRINGS: usize = 1024;
 /// Function names are cut to this (the shell's are all shorter).
@@ -395,6 +398,22 @@ impl Program {
     /// The result of the call a [`Step::Call`] asked for.
     pub fn reply(&mut self, value: impl Into<Num>) {
         let _ = self.replies.push(value.into().into()); // there is room: `reply_slot` checked
+    }
+
+    /// A string as the result of the call a [`Step::Call`] asked for (what `read` read). It
+    /// goes with the joined strings; `false` if there is no room for it even after the ones
+    /// no longer used are cleared away.
+    pub fn reply_str(&mut self, s: &str) -> bool {
+        if self.strings.len() + s.len() > STRINGS {
+            self.compact(); // between steps, so every value is in `vars` and `replies`
+        }
+        let start = self.strings.len();
+        if self.strings.extend_from_slice(s.as_bytes()).is_err() {
+            return false;
+        }
+        let v = if s.is_empty() { Value::Str(0, 0) } else { Value::Joined(start, self.strings.len()) };
+        let _ = self.replies.push(v); // there is room: `reply_slot` checked
+        true
     }
 
     /// Where the joined strings the variables and replies hold are.
@@ -1472,5 +1491,27 @@ mod tests {
         assert_eq!(kind("if 1 { continue }"), ErrorKind::BreakOutside);
         assert_eq!(kind("fn f() { break }\nwhile 1 { f() }"), ErrorKind::BreakOutside);
         assert_eq!(kind("while 1 { break 2 }"), ErrorKind::Syntax);
+    }
+
+    #[test]
+    fn a_string_as_a_reply() {
+        // `read` gives text: it is kept like a joined string, and makes room for itself.
+        let src = "let keep = \"k\" + 1\nlet i = 0\nwhile i < 40 {\n  let s = read(\"f\") + i\n  i = i + 1\n}\nprint s, keep, read(\"f\") == \"0123456789012345678901234567890123456789\"";
+        let text = "0123456789012345678901234567890123456789";
+        let mut p = Program::new();
+        let mut out = Out::new();
+        loop {
+            match p.step(src).unwrap() {
+                Step::Call => assert!(p.reply_str(text)),
+                Step::Printed => out += p.output(),
+                Step::Ran => {}
+                Step::Done => break,
+            }
+        }
+        assert_eq!(out, std::format!("{text}39 k1 1"));
+        // Too big even when everything else is cleared away.
+        let mut p = Program::new();
+        assert_eq!(p.step("let s = read(\"f\")"), Ok(Step::Call));
+        assert!(!p.reply_str(&"x".repeat(STRINGS + 1)));
     }
 }

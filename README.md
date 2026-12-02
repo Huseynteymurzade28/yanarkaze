@@ -131,7 +131,7 @@ Files (ember, in flash: NUCLEO and the simulator):
   mv <file> <name>     rename a file
   df                   how much room the files take
   format yes           erase every file and start ember afresh
-  run <file> [args]    run a script (or just type its name: boot runs boot.ynk)
+  run <file> [args]    run a script (or just type its name: boot runs boot.ynk, or boot.ylk)
   yeloka <file>        run a program in yeloka, the built-in language (early days)
   edit <file>          full-screen editor: arrows, Home/End, PgUp/PgDn; ^S saves, ^X quits
 
@@ -216,8 +216,9 @@ yanarkaze> run greet Ayse > out.txt    -> what it printed, in a file
 yeloka is a small language for scripts that need logic, just begun: integers, floats and
 strings, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`, `if` / `else if` / `else` and
 `while` (with `break` and `continue`), functions, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
-program, so a loop that never ends is fine. Its files end in `.ylk`. It reaches the hardware
-through calls:
+program, so a loop that never ends is fine. Its files end in `.ylk`, and start like scripts:
+`yeloka blink.ylk`, `run blink` or just `blink` (when there is no `blink.ynk`), from a script
+too, and at every boot with `autorun blink; save`. It reaches the hardware through calls:
 
 | call                       | does                                                       |
 |----------------------------|------------------------------------------------------------|
@@ -227,8 +228,18 @@ through calls:
 | `adc(pin)`                 | the voltage on a pin, in mV                                |
 | `pwm(pin, percent[, hz])`  | PWM, 0-100 % (1000 Hz unless given; 12.5 % works too)      |
 | `temp()`                   | the chip's temperature in degrees C, a float (23.4)        |
+| `room_temp()`              | the room sensor's temperature, degrees C                   |
+| `humidity()`               | the room sensor's relative humidity, %                     |
+| `pressure()`               | the room sensor's air pressure, hPa                        |
 | `button()`                 | 1 if the button was pressed since it was last asked        |
 | `oled(...)`                | shows its arguments on the display, joined like `print`    |
+| `append(file, line)`       | adds a line to a file, making it if needed                 |
+| `write(file, text)`        | replaces a file (or makes it) with the text                |
+| `read(file)`               | the file's text, as a string (1 KB at most)                |
+
+The room sensor is a BME280, BMP280, SHT3x or AHT20, found at the first call (`env` shows
+which). Not every one measures everything: the BMP280 has no humidity, the SHT3x and AHT20
+no pressure. A line for `append` is cut at 128 bytes.
 
 A pin is its name in quotes (`"PA5"`, `"GP16"`, `"A0"`) or its number. Strings can be kept
 in variables, passed around and compared with `==` / `!=`: `let led = "D2"`. `+` with a
@@ -264,6 +275,17 @@ while not button() {
 }
 print "blinked", n / 2, "times"
 oled("temp", temp(), "C")
+```
+
+```
+# logger.ylk: the room, once a minute, into a file and on the display.
+# 'autorun logger; save' and the board does it on its own from then on.
+while 1 {
+    let line = "t=" + room_temp() + " h=" + humidity()
+    append("room.txt", line)
+    oled(line)
+    sleep(60000)
+}
 ```
 
 The autorun is skipped after a watchdog reset, in case it is what hung the board. Settings

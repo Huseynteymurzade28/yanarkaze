@@ -35,6 +35,10 @@ enum CallError {
     /// The arguments do not fit: what they should be.
     Usage(&'static str),
     Hw(HwError),
+    Fs(crate::ember::FsError),
+    Env(crate::env::EnvError),
+    /// What went wrong, in words.
+    Says(&'static str),
 }
 
 impl From<HwError> for CallError {
@@ -43,7 +47,21 @@ impl From<HwError> for CallError {
     }
 }
 
-const FUNCTIONS: &str = "sleep, gpio, adc, pwm, temp, button, oled, int, float, round";
+const FUNCTIONS: &str = "sleep, gpio, adc, pwm, temp, room_temp, humidity, pressure, button, oled, append, write, \
+                         read, int, float, round";
+
+/// What a call gives back.
+enum Reply {
+    Num(Num),
+    /// Text, for `read`: it is in `bufs.script`, this long.
+    Text(usize),
+}
+
+impl<T: Into<Num>> From<T> for Reply {
+    fn from(n: T) -> Self {
+        Reply::Num(n.into())
+    }
+}
 
 impl<S: System, R: Read, W: Write> Shell<S, R, W> {
     /// Runs a yeloka program from a file.
@@ -72,6 +90,7 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
         let owned_button = GAME_ACTIVE.swap(true, Ordering::Relaxed);
         BUTTON_SIGNAL.reset();
         self.bufs.program.reset();
+        self.yeloka_room = None; // looked for again, at the first call that needs it
         let mut steps = 0u32;
         loop {
             // A run of steps with the source and the program borrowed from the static
@@ -98,7 +117,24 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                 }
                 Ok(Step::Call) => match self.yeloka_call().await {
                     Ok(v) => {
-                        self.bufs.program.reply(v);
+                        match v {
+                            Reply::Num(v) => self.bufs.program.reply(v),
+                            Reply::Text(len) => {
+                                let text = core::str::from_utf8(&self.bufs.script[..len]).unwrap_or("");
+                                if !self.bufs.program.reply_str(text) {
+                                    let line = self
+                                        .bufs
+                                        .program
+                                        .line(core::str::from_utf8(&self.bufs.file[..n]).unwrap_or(""));
+                                    out!(
+                                        self.term,
+                                        "{name}: line {line}: read: the file does not fit in yeloka's {} bytes for strings\r\n",
+                                        crate::yeloka::STRINGS
+                                    );
+                                    break;
+                                }
+                            }
+                        }
                         // Calls count as steps, so a loop of nothing but calls gets checked too.
                         steps += 1;
                         if !steps.is_multiple_of(256) {
@@ -122,6 +158,9 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                             }
                             CallError::Usage(usage) => out!(self.term, "{name}: line {line}: usage: {usage}\r\n"),
                             CallError::Hw(e) => out!(self.term, "{name}: line {line}: {call}: {e}\r\n"),
+                            CallError::Fs(e) => out!(self.term, "{name}: line {line}: {call}: {e}\r\n"),
+                            CallError::Env(e) => out!(self.term, "{name}: line {line}: {call}: {e}\r\n"),
+                            CallError::Says(what) => out!(self.term, "{name}: line {line}: {call}: {what}\r\n"),
                             CallError::Stopped => {}
                         }
                         break;
@@ -155,7 +194,7 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
     }
 
     /// Carries out the call the program is waiting on.
-    async fn yeloka_call(&mut self) -> Result<Num, CallError> {
+    async fn yeloka_call(&mut self) -> Result<Reply, CallError> {
         // A copy (a few hundred bytes), so the call can use the whole shell.
         let call: Call = self.bufs.program.call().clone();
         let args = call.args.as_slice();
@@ -228,7 +267,74 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
             }
             "temp" if args.is_empty() => Ok(SAMPLE.lock(|s| s.get()).reading.temp_c.into()),
             "button" if args.is_empty() => Ok((BUTTON_SIGNAL.try_take().is_some() as i32).into()),
+            "room_temp" | "humidity" | "pressure" if args.is_empty() => {
+                let sensor = match self.yeloka_room {
+                    Some(sensor) => sensor,
+                    None => {
+                        let found = crate::env::detect(&mut self.sys).await.first().copied();
+                        let Some(sensor) = found else {
+                            return Err(CallError::Says("no room sensor found (BME280, BMP280, SHT3x or AHT20)"));
+                        };
+                        self.yeloka_room = Some(sensor);
+                        sensor
+                    }
+                };
+                let r = crate::env::read(&mut self.sys, sensor).await.map_err(CallError::Env)?;
+                let value = match call.name.as_str() {
+                    "room_temp" => Some(r.temp_c),
+                    "humidity" => r.humidity,
+                    _ => r.pressure_hpa,
+                };
+                value.map(Reply::from).ok_or(CallError::Says(
+                    "the room sensor cannot measure this (the BMP280 has no humidity, the SHT3x and AHT20 no pressure)",
+                ))
+            }
+            "append" | "write" => {
+                const USAGE: &str = "append(file, line) adds a line, write(file, text) replaces the file";
+                let (Some(Arg::Str(file)), Some(text), 2) = (args.first(), args.get(1), args.len()) else {
+                    return Err(CallError::Usage(USAGE));
+                };
+                let mut data: String<LINE> = String::new();
+                let _ = match text {
+                    Arg::Int(v) => write!(data, "{v}"),
+                    Arg::Float(x) => {
+                        write_float(&mut data, *x);
+                        Ok(())
+                    }
+                    Arg::Str(s) => data.push_str(s).map_err(|_| core::fmt::Error),
+                };
+                let mut fs = ember(&mut self.sys).map_err(CallError::Fs)?;
+                if call.name == "write" {
+                    fs.write(file, data.as_bytes()).await.map_err(CallError::Fs)?;
+                } else {
+                    // The line, then its end, so nothing can come between them.
+                    let mut line = [0u8; LINE + 1];
+                    line[..data.len()].copy_from_slice(data.as_bytes());
+                    line[data.len()] = b'\n';
+                    fs.append(file, &line[..=data.len()]).await.map_err(CallError::Fs)?;
+                }
+                Ok(0.into())
+            }
+            "read" => {
+                let (Some(Arg::Str(file)), 1) = (args.first(), args.len()) else {
+                    return Err(CallError::Usage("read(file), its text as a string"));
+                };
+                // The script buffer is free during a command: a script reads its file again
+                // for each line.
+                let n = match ember(&mut self.sys) {
+                    Ok(mut fs) => fs.read(file, &mut self.bufs.script).await,
+                    Err(e) => Err(e),
+                }
+                .map_err(CallError::Fs)?;
+                if core::str::from_utf8(&self.bufs.script[..n]).is_err() {
+                    return Err(CallError::Says("not text"));
+                }
+                Ok(Reply::Text(n))
+            }
             "temp" => Err(CallError::Usage("temp()")),
+            "room_temp" | "humidity" | "pressure" => {
+                Err(CallError::Usage("room_temp(), humidity() and pressure() take nothing"))
+            }
             "button" => Err(CallError::Usage("button()")),
             "oled" => {
                 let mut text: String<LINE> = String::new();

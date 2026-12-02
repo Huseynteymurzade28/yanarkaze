@@ -1,5 +1,8 @@
 //! Scripts: files of command lines, run with `run boot.ynk` or just `boot`.
 //!
+//! yeloka programs (`.ylk`) start the same way: `blink` runs `blink.ylk` when there is no
+//! `blink.ynk`, with `yeloka` rather than as command lines.
+//!
 //! Each line is a command line as typed at the prompt (aliases, `;`, `>` and `>>` work), `#`
 //! starts a comment line, and `$1`..`$9`, `$*` and `$0` are the script's arguments and name.
 //! A script can run another one. That is done with an explicit stack of frames rather than
@@ -80,40 +83,53 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
             let (file, args) = split_word(rest);
             return Some((file.try_into().ok().unwrap_or_default(), args.try_into().ok().unwrap_or_default()));
         }
-        if crate::shell::is_command(first) || !ember::valid_name(first) || first.len() + EXTENSION.len() > NAME_LEN {
+        if crate::shell::is_command(first) || !ember::valid_name(first) {
             return None;
         }
-        let mut file = Name::new();
-        let _ = write!(file, "{first}{EXTENSION}");
+        let file = self.with_extension(first).await?;
+        Some((file, rest.try_into().ok().unwrap_or_default()))
+    }
+
+    /// `name.ynk`, or else `name.ylk`, if there is such a file.
+    async fn with_extension(&mut self, name: &str) -> Option<Name> {
+        let mut fs = open_ember(&mut self.sys).ok()?;
+        for ext in [EXTENSION, crate::yeloka::EXTENSION] {
+            let mut file = Name::new();
+            if write!(file, "{name}{ext}").is_ok() && fs.find(&file).await.ok().flatten().is_some() {
+                return Some(file);
+            }
+        }
+        None
+    }
+
+    /// The file `run name` means: `name` itself, or else `name.ynk` or `name.ylk` when `name`
+    /// has no dot.
+    async fn resolve(&mut self, name: &str) -> Name {
+        let plain: Name = name.try_into().unwrap_or_default();
+        if name.contains('.') {
+            return plain;
+        }
         let exists = match open_ember(&mut self.sys) {
-            Ok(mut fs) => fs.find(&file).await.ok().flatten().is_some(),
+            Ok(mut fs) => fs.find(name).await.ok().flatten().is_some(),
             Err(_) => false,
         };
-        exists.then(|| (file, rest.try_into().ok().unwrap_or_default()))
+        if exists {
+            return plain;
+        }
+        self.with_extension(name).await.unwrap_or(plain)
     }
 
     /// Runs a script to the end, or until a key is pressed.
     pub(crate) async fn run_script(&mut self, name: &str, args: &str) {
         if name.is_empty() {
-            self.term.print("usage: run <file> [args]   (or just the name of a .ynk file)\r\n").await;
+            self.term.print("usage: run <file> [args]   (or just the name of a .ynk or .ylk file)\r\n").await;
             return;
         }
         // `run boot` finds boot.ynk when there is no file called just "boot".
-        let mut file: Name = name.try_into().unwrap_or_default();
-        if !name.contains('.') {
-            let mut with_ext = Name::new();
-            if write!(with_ext, "{name}{EXTENSION}").is_ok() {
-                let (plain, ext) = match open_ember(&mut self.sys) {
-                    Ok(mut fs) => (
-                        fs.find(name).await.ok().flatten().is_some(),
-                        fs.find(&with_ext).await.ok().flatten().is_some(),
-                    ),
-                    Err(_) => (false, false),
-                };
-                if !plain && ext {
-                    file = with_ext;
-                }
-            }
+        let file = self.resolve(name).await;
+        if file.ends_with(crate::yeloka::EXTENSION) {
+            self.cmd_yeloka(Some(&file)).await;
+            return;
         }
         let mut stack: heapless::Vec<Frame, DEPTH> = heapless::Vec::new();
         let _ = stack.push(Frame {
@@ -170,6 +186,20 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                 }
                 let (cmd, redirect) = split_redirect(part);
                 if let Some((script, script_args)) = self.script_of(cmd).await {
+                    let script = self.resolve(&script).await;
+                    if script.ends_with(crate::yeloka::EXTENSION) {
+                        // A program, not lines: it runs here and now. The script reads its
+                        // own file again for its next line, so the buffers are free.
+                        match redirect {
+                            Some((file, append)) => {
+                                self.term.start_capture();
+                                self.cmd_yeloka(Some(&script)).await;
+                                self.finish_redirect(file, append).await;
+                            }
+                            None => self.cmd_yeloka(Some(&script)).await,
+                        }
+                        continue;
+                    }
                     if redirect.is_some() {
                         self.term.print("note: > after a script inside a script is ignored\r\n").await;
                     }
