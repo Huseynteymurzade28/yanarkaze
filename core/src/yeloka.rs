@@ -10,8 +10,16 @@
 //! }
 //! ```
 //!
-//! So far: integers, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`,
-//! `if` / `else`, `while` and calls like `sleep(500)` or `temp()`, which the shell answers.
+//! So far: integers and strings, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`,
+//! `if` / `else`, `while`, functions (`fn sq(x) { return x * x }`) and calls like
+//! `sleep(500)` or `temp()`, which the shell answers.
+//!
+//! A `fn` is defined at the top level and can be called from anywhere, before its
+//! definition too. Its parameters and `let`s are its own; it can read and change the top
+//! level's variables, not another `fn`'s. Without a `return` it returns 0.
+//!
+//! Strings can be kept in variables, passed to calls and printed, and compared with `==` and
+//! `!=`, so a pin can have a name: `let led = "D2"`. They do no arithmetic.
 //!
 //! It runs straight from the source text (no syntax tree, so no heap), one statement per
 //! [`Program::step`], so the shell prints each line as it comes and a key stops a program
@@ -21,7 +29,11 @@
 //! The program keeps no reference to its source, which the caller passes to every step:
 //! between steps the caller is free to use the buffer the source lives in, and itself.
 //!
-//! A call stops the step: [`Step::Call`] hands it to the caller, which does it (it may take
+//! A call to a `fn` stops the step too: the program goes into its body, and when it
+//! returns, the statement that called it runs again with the result as a reply, the way the
+//! shell's calls do (below). So `fn`s recurse on a stack of their own, not Rust's.
+//!
+//! A call to the shell stops the step: [`Step::Call`] hands it to the caller, which does it (it may take
 //! time, like `sleep`) and gives the result to [`Program::reply`]. The statement then runs
 //! again from its start, and the calls it has already made answer from their replies, in
 //! order, so each one happens exactly once. That is safe because only whole statements
@@ -32,15 +44,22 @@ use core::fmt::Write as _;
 
 use heapless::String;
 
-const MAX_VARS: usize = 32;
-/// Blocks inside blocks.
-const MAX_DEPTH: usize = 32;
+/// Variables, all functions' together.
+const MAX_VARS: usize = 128;
+/// Blocks inside blocks, and calls to `fn`s inside calls.
+const MAX_DEPTH: usize = 64;
 /// Calls in one statement.
 const MAX_CALLS: usize = 8;
+/// The replies kept for the statements waiting on a `fn`, all together.
+const MAX_REPLIES: usize = 64;
+/// `fn` definitions.
+const MAX_FNS: usize = 16;
 /// Arguments to one call.
 pub const MAX_ARGS: usize = 4;
-/// The longest line one `print` makes, and the longest string argument; the rest is cut off.
+/// The longest line one `print` makes; the rest is cut off.
 pub const LINE: usize = 128;
+/// The longest string given to the shell in a call; the rest is cut off.
+pub const ARG: usize = 64;
 /// Function names are cut to this (the shell's are all shorter).
 const NAME: usize = 16;
 
@@ -53,8 +72,18 @@ pub enum ErrorKind {
     TooDeep,
     TooManyArguments,
     TooManyCalls,
+    TooManyFunctions,
+    SameFunctionTwice,
+    /// A `fn` inside a block or another `fn`.
+    FnNotAtTop,
+    ReturnOutside,
+    WrongArgumentCount,
+    /// A string where a number is needed.
+    NotANumber,
     /// Not an error: a call is waiting for its reply. Never leaves [`Program::step`].
     Pending,
+    /// Not an error: a call to a `fn` has just entered it. Never leaves [`Program::step`].
+    Entered,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,11 +99,17 @@ impl core::fmt::Display for Error {
             ErrorKind::Syntax => "syntax error",
             ErrorKind::UnknownVariable => "unknown variable (give it a value with let first)",
             ErrorKind::DivideByZero => "division by zero",
-            ErrorKind::TooManyVariables => "too many variables (32 at most)",
-            ErrorKind::TooDeep => "blocks nested too deep (32 at most)",
+            ErrorKind::TooManyVariables => "too many variables (128 at most, counting every fn call's own)",
+            ErrorKind::TooDeep => "nested too deep (64 blocks and fn calls at most)",
             ErrorKind::TooManyArguments => "too many arguments (4 at most)",
             ErrorKind::TooManyCalls => "too many calls in one statement (8 at most)",
-            ErrorKind::Pending => "a call is waiting",
+            ErrorKind::TooManyFunctions => "too many functions (16 at most)",
+            ErrorKind::SameFunctionTwice => "a function with this name is already defined",
+            ErrorKind::FnNotAtTop => "fn can only be at the top level, outside any block",
+            ErrorKind::ReturnOutside => "return outside a function",
+            ErrorKind::WrongArgumentCount => "wrong number of arguments for this function",
+            ErrorKind::NotANumber => "a string where a number is needed",
+            ErrorKind::Pending | ErrorKind::Entered => "a call is waiting",
         };
         write!(f, "line {}: {what}", self.line)
     }
@@ -101,7 +136,35 @@ pub struct Call {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Arg {
     Int(i32),
-    Str(String<LINE>),
+    Str(String<ARG>),
+}
+
+/// A value: a number, or a string (where its text is in the source: strings are only ever
+/// written in the program, so they need no room of their own).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Value {
+    Int(i32),
+    Str(usize, usize),
+}
+
+impl Value {
+    fn int(self) -> R<i32> {
+        match self {
+            Value::Int(n) => Ok(n),
+            Value::Str(..) => Err(ErrorKind::NotANumber),
+        }
+    }
+
+    /// As a condition: a number other than 0 is true.
+    fn truth(self) -> R<bool> {
+        Ok(self.int()? != 0)
+    }
+}
+
+impl From<bool> for Value {
+    fn from(b: bool) -> Self {
+        Value::Int(b as i32)
+    }
 }
 
 /// A block the program is inside.
@@ -111,6 +174,26 @@ enum Frame {
     Branch,
     /// The body of the `while` at this position: when it ends, the `while` runs again.
     Loop(usize),
+    /// The body of a `fn`, and what to go back to when it returns.
+    Call(Caller),
+}
+
+/// Where a call to a `fn` came from: what the program goes back to when it returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Caller {
+    /// The statement that made the call, which runs again with the result as a reply.
+    statement: usize,
+    vars_base: usize,
+    reply_base: usize,
+    globals: usize,
+}
+
+/// A `fn`: where its name, its parameters (after the `(`) and its body (after the `{`) are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FnDef {
+    name: (usize, usize),
+    params: usize,
+    body: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,38 +208,101 @@ enum Tok<'a> {
     Eof,
 }
 
-/// A program being run, one step at a time.
-#[derive(Default)]
+/// A program being run, one step at a time. It takes a few KB, so the shell keeps one in a
+/// static and [`Program::reset`]s it for every run.
 pub struct Program {
     pos: usize,
-    /// Each variable: where its name is in the source (start, end), and its value.
-    vars: heapless::Vec<(usize, usize, i32), MAX_VARS>,
+    /// Each variable: where its name is in the source (start, end), and its value. The
+    /// running `fn`'s own are from `vars_base` on; the top level's are below `globals` (all
+    /// of them, outside any `fn`).
+    vars: heapless::Vec<(usize, usize, Value), MAX_VARS>,
+    vars_base: usize,
+    globals: usize,
+    /// How many `fn` calls the program is inside.
+    depth: usize,
     frames: heapless::Vec<Frame, MAX_DEPTH>,
+    fns: heapless::Vec<FnDef, MAX_FNS>,
+    /// The `fn`s have been found (before the first step).
+    scanned: bool,
     out: String<LINE>,
-    /// The results of the calls the current statement has made so far, in order.
-    replies: heapless::Vec<i32, MAX_CALLS>,
+    /// The results of the calls the statements made so far, in order: the running
+    /// statement's are from `reply_base` on, the ones below belong to statements waiting
+    /// for a `fn` to return.
+    replies: heapless::Vec<Value, MAX_REPLIES>,
+    reply_base: usize,
+    /// The next step runs the same statement again, with the replies it has.
+    again: bool,
+    /// Where the running statement starts.
+    statement: usize,
     /// How many calls the current run of the statement has come to.
     calls: usize,
     call: Call,
 }
 
 impl Program {
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Program {
+            pos: 0,
+            vars: heapless::Vec::new(),
+            vars_base: 0,
+            globals: 0,
+            depth: 0,
+            frames: heapless::Vec::new(),
+            fns: heapless::Vec::new(),
+            scanned: false,
+            out: String::new(),
+            replies: heapless::Vec::new(),
+            reply_base: 0,
+            again: false,
+            statement: 0,
+            calls: 0,
+            call: Call { name: String::new(), args: heapless::Vec::new() },
+        }
+    }
+
+    /// Back to the start, for another program (in place: a new one would be built on the
+    /// stack first).
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        self.vars.clear();
+        self.vars_base = 0;
+        self.globals = 0;
+        self.depth = 0;
+        self.frames.clear();
+        self.fns.clear();
+        self.scanned = false;
+        self.out.clear();
+        self.replies.clear();
+        self.reply_base = 0;
+        self.again = false;
+        self.statement = 0;
+        self.calls = 0;
+        self.call.name.clear();
+        self.call.args.clear();
     }
 
     /// Runs one statement (or the end of a block) of `src`, which must be the same source
     /// every time.
     pub fn step(&mut self, src: &str) -> Result<Step, Error> {
-        let start = self.pos;
-        self.calls = 0;
-        let result = Interp { src, p: self }.step();
-        if result == Err(ErrorKind::Pending) {
-            self.pos = start;
-            return Ok(Step::Call);
+        if !self.scanned {
+            self.scanned = true;
+            Interp { src, p: self }.scan().map_err(|kind| Error { kind, line: self.line(src) })?;
         }
-        self.replies.clear();
-        result.map_err(|kind| Error { kind, line: self.line(src) })
+        if !self.again {
+            self.replies.truncate(self.reply_base);
+        }
+        self.again = false;
+        self.statement = self.pos;
+        self.calls = 0;
+        match (Interp { src, p: self }).step() {
+            Err(ErrorKind::Pending) => {
+                self.pos = self.statement;
+                self.again = true;
+                Ok(Step::Call)
+            }
+            Err(ErrorKind::Entered) => Ok(Step::Ran),
+            result => result.map_err(|kind| Error { kind, line: self.line(src) }),
+        }
     }
 
     /// What the last `print` printed (without the newline).
@@ -171,7 +317,7 @@ impl Program {
 
     /// The result of the call a [`Step::Call`] asked for.
     pub fn reply(&mut self, value: i32) {
-        let _ = self.replies.push(value); // there is room: `call` checked
+        let _ = self.replies.push(Value::Int(value)); // there is room: `reply_slot` checked
     }
 
     /// The 1-based source line the program is at (for the caller's own errors, about a call).
@@ -264,35 +410,35 @@ impl<'a> Interp<'a, '_> {
 
     // --- expressions, lowest precedence first
 
-    fn expr(&mut self) -> R<i32> {
+    fn expr(&mut self) -> R<Value> {
         let mut v = self.and()?;
         while self.peek().0 == Tok::Ident("or") {
             self.next();
             let r = self.and()?;
-            v = (v != 0 || r != 0) as i32;
+            v = Value::from(v.truth()? || r.truth()?);
         }
         Ok(v)
     }
 
-    fn and(&mut self) -> R<i32> {
+    fn and(&mut self) -> R<Value> {
         let mut v = self.not()?;
         while self.peek().0 == Tok::Ident("and") {
             self.next();
             let r = self.not()?;
-            v = (v != 0 && r != 0) as i32;
+            v = Value::from(v.truth()? && r.truth()?);
         }
         Ok(v)
     }
 
-    fn not(&mut self) -> R<i32> {
+    fn not(&mut self) -> R<Value> {
         if self.peek().0 == Tok::Ident("not") {
             self.next();
-            return Ok((self.not()? == 0) as i32);
+            return Ok(Value::from(!self.not()?.truth()?));
         }
         self.compare()
     }
 
-    fn compare(&mut self) -> R<i32> {
+    fn compare(&mut self) -> R<Value> {
         let l = self.sum()?;
         let op = match self.peek().0 {
             Tok::Op(o @ ("==" | "!=" | "<" | "<=" | ">" | ">=")) => o,
@@ -300,34 +446,39 @@ impl<'a> Interp<'a, '_> {
         };
         self.next();
         let r = self.sum()?;
-        Ok(match op {
+        if let ("==" | "!=", Value::Str(..), _) | ("==" | "!=", _, Value::Str(..)) = (op, l, r) {
+            // Strings are equal when their text is; a string never equals a number.
+            let same = match (l, r) {
+                (Value::Str(a, b), Value::Str(c, d)) => self.src[a..b] == self.src[c..d],
+                _ => false,
+            };
+            return Ok(Value::from(same == (op == "==")));
+        }
+        let (l, r) = (l.int()?, r.int()?);
+        Ok(Value::from(match op {
             "==" => l == r,
             "!=" => l != r,
             "<" => l < r,
             "<=" => l <= r,
             ">" => l > r,
             _ => l >= r,
-        } as i32)
+        }))
     }
 
-    fn sum(&mut self) -> R<i32> {
+    fn sum(&mut self) -> R<Value> {
         let mut v = self.product()?;
         loop {
-            match self.peek().0 {
-                Tok::Op("+") => {
-                    self.next();
-                    v = v.wrapping_add(self.product()?);
-                }
-                Tok::Op("-") => {
-                    self.next();
-                    v = v.wrapping_sub(self.product()?);
-                }
+            let op = match self.peek().0 {
+                Tok::Op(o @ ("+" | "-")) => o,
                 _ => return Ok(v),
-            }
+            };
+            self.next();
+            let (l, r) = (v.int()?, self.product()?.int()?);
+            v = Value::Int(if op == "+" { l.wrapping_add(r) } else { l.wrapping_sub(r) });
         }
     }
 
-    fn product(&mut self) -> R<i32> {
+    fn product(&mut self) -> R<Value> {
         let mut v = self.unary()?;
         loop {
             let op = match self.peek().0 {
@@ -335,23 +486,27 @@ impl<'a> Interp<'a, '_> {
                 _ => return Ok(v),
             };
             self.next();
-            let r = self.unary()?;
-            v = match op {
-                "*" => v.wrapping_mul(r),
+            let (l, r) = (v.int()?, self.unary()?.int()?);
+            v = Value::Int(match op {
+                "*" => l.wrapping_mul(r),
                 _ if r == 0 => return Err(ErrorKind::DivideByZero),
-                "/" => v.wrapping_div(r),
-                _ => v.wrapping_rem(r),
-            };
+                "/" => l.wrapping_div(r),
+                _ => l.wrapping_rem(r),
+            });
         }
     }
 
-    fn unary(&mut self) -> R<i32> {
+    fn unary(&mut self) -> R<Value> {
         if self.peek().0 == Tok::Op("-") {
             self.next();
-            return Ok(self.unary()?.wrapping_neg());
+            return Ok(Value::Int(self.unary()?.int()?.wrapping_neg()));
         }
         match self.next() {
-            Tok::Num(n) => Ok(n),
+            Tok::Num(n) => Ok(Value::Int(n)),
+            Tok::Str(s) => {
+                let start = self.offset(s);
+                Ok(Value::Str(start, start + s.len()))
+            }
             Tok::Ident(name) if self.peek().0 == Tok::Op("(") => self.call(name),
             Tok::Ident(name) => self.var(name).map(|i| self.p.vars[i].2).ok_or(ErrorKind::UnknownVariable),
             Tok::Op("(") => {
@@ -363,21 +518,20 @@ impl<'a> Interp<'a, '_> {
         }
     }
 
+    /// Where a slice of the source starts in it.
+    fn offset(&self, part: &str) -> usize {
+        part.as_ptr() as usize - self.src.as_ptr() as usize
+    }
+
     /// A call (its name was just read, `(` is next): its reply if it has been made in an
-    /// earlier run of this statement, otherwise it is handed to the caller.
-    fn call(&mut self, name: &str) -> R<i32> {
+    /// earlier run of this statement, otherwise it is made.
+    fn call(&mut self, name: &str) -> R<Value> {
         self.expect("(")?;
-        let mut args = heapless::Vec::new();
+        let mut args: heapless::Vec<Value, MAX_ARGS> = heapless::Vec::new();
         if self.peek().0 != Tok::Op(")") {
             loop {
-                let arg = match self.peek().0 {
-                    Tok::Str(s) => {
-                        self.next();
-                        Arg::Str(cut(s))
-                    }
-                    _ => Arg::Int(self.expr()?),
-                };
-                args.push(arg).map_err(|_| ErrorKind::TooManyArguments)?;
+                let v = self.expr()?;
+                args.push(v).map_err(|_| ErrorKind::TooManyArguments)?;
                 if self.peek().0 != Tok::Op(",") {
                     break;
                 }
@@ -385,32 +539,150 @@ impl<'a> Interp<'a, '_> {
             }
         }
         self.expect(")")?;
-        let n = self.p.calls;
-        self.p.calls += 1;
-        if let Some(&v) = self.p.replies.get(n) {
+        if let Some(v) = self.reply_slot()? {
             return Ok(v);
         }
-        if n >= MAX_CALLS {
-            return Err(ErrorKind::TooManyCalls);
+        if let Some(f) = self.p.fns.iter().position(|f| &self.src[f.name.0..f.name.1] == name) {
+            return self.enter(f, &args);
         }
+        let args = args
+            .iter()
+            .map(|&v| match v {
+                Value::Int(n) => Arg::Int(n),
+                Value::Str(a, b) => Arg::Str(cut(&self.src[a..b])),
+            })
+            .collect();
         self.p.call = Call { name: cut(name), args };
         Err(ErrorKind::Pending)
     }
 
-    // --- statements
-
-    /// The index of a variable.
-    fn var(&self, name: &str) -> Option<usize> {
-        self.p.vars.iter().position(|&(s, e, _)| &self.src[s..e] == name)
+    /// Counts a call: its reply, if an earlier run of the statement got one.
+    fn reply_slot(&mut self) -> R<Option<Value>> {
+        let n = self.p.reply_base + self.p.calls;
+        self.p.calls += 1;
+        if let Some(&v) = self.p.replies.get(n) {
+            return Ok(Some(v));
+        }
+        if self.p.calls > MAX_CALLS || n >= MAX_REPLIES {
+            return Err(ErrorKind::TooManyCalls);
+        }
+        Ok(None)
     }
 
-    fn set(&mut self, name: &str, v: i32) -> R<()> {
-        if let Some(i) = self.var(name) {
-            self.p.vars[i].2 = v;
-            return Ok(());
+    /// Calls the `fn` `f`: its parameters become its first variables, and its body the next
+    /// steps. Ends the step (with [`ErrorKind::Entered`]).
+    fn enter(&mut self, f: usize, args: &[Value]) -> R<Value> {
+        let def = self.p.fns[f];
+        let caller = Caller {
+            statement: self.p.statement,
+            vars_base: self.p.vars_base,
+            reply_base: self.p.reply_base,
+            globals: self.p.globals,
+        };
+        if self.p.depth == 0 {
+            self.p.globals = self.p.vars.len();
         }
-        // `name` is a slice of the source: where it starts tells where it is.
-        let start = name.as_ptr() as usize - self.src.as_ptr() as usize;
+        self.p.vars_base = self.p.vars.len();
+        self.p.reply_base = self.p.replies.len();
+        self.p.depth += 1;
+        self.p.frames.push(Frame::Call(caller)).map_err(|_| ErrorKind::TooDeep)?;
+        self.p.pos = def.params;
+        let mut args = args.iter();
+        if self.peek().0 == Tok::Op(")") {
+            self.next();
+        } else {
+            loop {
+                let Tok::Ident(param) = self.next() else { return Err(ErrorKind::Syntax) };
+                let Some(&v) = args.next() else { return Err(ErrorKind::WrongArgumentCount) };
+                self.new_var(param, v)?;
+                if self.next() == Tok::Op(")") {
+                    break;
+                }
+            }
+        }
+        if args.next().is_some() {
+            return Err(ErrorKind::WrongArgumentCount);
+        }
+        self.p.pos = def.body;
+        Err(ErrorKind::Entered)
+    }
+
+    /// Returns from the `fn` that `caller` called: its variables and replies go, and the
+    /// statement that called it runs again, with `value` as the call's reply.
+    fn leave(&mut self, caller: Caller, value: Value) {
+        self.p.vars.truncate(self.p.vars_base);
+        self.p.replies.truncate(self.p.reply_base);
+        self.p.vars_base = caller.vars_base;
+        self.p.reply_base = caller.reply_base;
+        self.p.globals = caller.globals;
+        self.p.depth -= 1;
+        let _ = self.p.replies.push(value); // room: the call counted in `reply_slot`
+        self.p.pos = caller.statement;
+        self.p.again = true;
+    }
+
+    /// Finds the `fn`s, so they can be called from anywhere, before their definitions too.
+    fn scan(&mut self) -> R<()> {
+        let mut depth = 0;
+        loop {
+            match self.next() {
+                Tok::Eof => break,
+                Tok::Op("{") => depth += 1,
+                Tok::Op("}") => depth -= 1,
+                Tok::Ident("fn") if depth == 0 => {
+                    let Tok::Ident(name) = self.next() else { return Err(ErrorKind::Syntax) };
+                    self.expect("(")?;
+                    let params = self.p.pos;
+                    loop {
+                        match self.next() {
+                            Tok::Op(")") => break,
+                            Tok::Ident(_) | Tok::Op(",") => {}
+                            _ => return Err(ErrorKind::Syntax),
+                        }
+                    }
+                    self.expect("{")?;
+                    depth += 1;
+                    let start = self.offset(name);
+                    let def = FnDef { name: (start, start + name.len()), params, body: self.p.pos };
+                    if self.p.fns.iter().any(|f| &self.src[f.name.0..f.name.1] == name) {
+                        return Err(ErrorKind::SameFunctionTwice);
+                    }
+                    self.p.fns.push(def).map_err(|_| ErrorKind::TooManyFunctions)?;
+                }
+                _ => {}
+            }
+        }
+        self.p.pos = 0;
+        Ok(())
+    }
+
+    // --- statements
+
+    /// The index of a variable: the running `fn`'s own, or else the top level's.
+    fn var(&self, name: &str) -> Option<usize> {
+        let find = |r: core::ops::Range<usize>| r.into_iter().find(|&i| self.var_is(i, name));
+        find(self.p.vars_base..self.p.vars.len()).or_else(|| find(0..self.p.globals))
+    }
+
+    fn var_is(&self, i: usize, name: &str) -> bool {
+        let (s, e, _) = self.p.vars[i];
+        &self.src[s..e] == name
+    }
+
+    /// `let`: sets the running `fn`'s own variable (the top level's, outside any), making it
+    /// if it is not there yet.
+    fn let_var(&mut self, name: &str, v: Value) -> R<()> {
+        match (self.p.vars_base..self.p.vars.len()).find(|&i| self.var_is(i, name)) {
+            Some(i) => {
+                self.p.vars[i].2 = v;
+                Ok(())
+            }
+            None => self.new_var(name, v),
+        }
+    }
+
+    fn new_var(&mut self, name: &str, v: Value) -> R<()> {
+        let start = self.offset(name);
         self.p.vars.push((start, start + name.len(), v)).map_err(|_| ErrorKind::TooManyVariables)
     }
 
@@ -465,7 +737,7 @@ impl<'a> Interp<'a, '_> {
     /// The rest of an `if` (its condition is next): enters the branch that is taken, if any.
     fn if_rest(&mut self) -> R<()> {
         loop {
-            if self.expr()? != 0 {
+            if self.expr()?.truth()? {
                 return self.open(Frame::Branch);
             }
             self.skip_block()?;
@@ -493,12 +765,39 @@ impl<'a> Interp<'a, '_> {
                     self.end_statement()?;
                 }
                 Some(Frame::Loop(at)) => self.p.pos = at,
+                Some(Frame::Call(caller)) => self.leave(caller, Value::Int(0)), // the end: returns 0
             },
+            Tok::Ident("fn") => {
+                if !self.p.frames.is_empty() {
+                    return Err(ErrorKind::FnNotAtTop);
+                }
+                // Found before the first step: here it is only skipped.
+                while self.peek().0 != Tok::Op("{") {
+                    if self.next() == Tok::Eof {
+                        return Err(ErrorKind::Syntax);
+                    }
+                }
+                self.skip_block()?;
+                self.end_statement()?;
+            }
+            Tok::Ident("return") => {
+                let v = match self.peek().0 {
+                    Tok::End | Tok::Eof | Tok::Op("}") => Value::Int(0),
+                    _ => self.expr()?,
+                };
+                loop {
+                    match self.p.frames.pop() {
+                        Some(Frame::Call(caller)) => break self.leave(caller, v),
+                        Some(_) => {}
+                        None => return Err(ErrorKind::ReturnOutside),
+                    }
+                }
+            }
             Tok::Ident("let") => {
                 let Tok::Ident(name) = self.next() else { return Err(ErrorKind::Syntax) };
                 self.expect("=")?;
                 let v = self.expr()?;
-                self.set(name, v)?;
+                self.let_var(name, v)?;
                 self.end_statement()?;
             }
             Tok::Ident("print") => {
@@ -509,13 +808,17 @@ impl<'a> Interp<'a, '_> {
                         let _ = self.p.out.push(' ');
                     }
                     first = false;
-                    if let Tok::Str(s) = self.peek().0 {
-                        self.next();
-                        let room = LINE - self.p.out.len();
-                        let _ = self.p.out.push_str(&s[..floor_char(s, room)]);
-                    } else if !matches!(self.peek().0, Tok::End | Tok::Eof | Tok::Op("}")) {
-                        let v = self.expr()?;
-                        let _ = write!(self.p.out, "{v}");
+                    if !matches!(self.peek().0, Tok::End | Tok::Eof | Tok::Op("}")) {
+                        match self.expr()? {
+                            Value::Int(n) => {
+                                let _ = write!(self.p.out, "{n}");
+                            }
+                            Value::Str(a, b) => {
+                                let s = &self.src[a..b];
+                                let room = LINE - self.p.out.len();
+                                let _ = self.p.out.push_str(&s[..floor_char(s, room)]);
+                            }
+                        }
                     }
                     if self.peek().0 != Tok::Op(",") {
                         break;
@@ -527,7 +830,7 @@ impl<'a> Interp<'a, '_> {
             }
             Tok::Ident("if") => self.if_rest()?,
             Tok::Ident("while") => {
-                if self.expr()? != 0 {
+                if self.expr()?.truth()? {
                     self.open(Frame::Loop(here))?;
                 } else {
                     self.skip_block()?;
@@ -541,10 +844,8 @@ impl<'a> Interp<'a, '_> {
             Tok::Ident(name) => {
                 self.expect("=")?;
                 let v = self.expr()?;
-                if self.var(name).is_none() {
-                    return Err(ErrorKind::UnknownVariable);
-                }
-                self.set(name, v)?;
+                let i = self.var(name).ok_or(ErrorKind::UnknownVariable)?;
+                self.p.vars[i].2 = v;
                 self.end_statement()?;
             }
             _ => return Err(ErrorKind::Syntax),
@@ -660,9 +961,9 @@ mod tests {
         assert_eq!(r.unwrap_err().kind, ErrorKind::DivideByZero, "{o}");
         assert_eq!(o, "zero\n");
         assert_eq!(out(&src.replace("1 / 0", "0")), "zero\n1 1\n2 2\nend\n");
-        let deep = "if 1 { ".repeat(40) + &"} ".repeat(40);
+        let deep = "if 1 { ".repeat(70) + &"} ".repeat(70);
         assert_eq!(run(&deep).1.unwrap_err().kind, ErrorKind::TooDeep);
-        assert_eq!(out(&("if 1 { ".repeat(30) + "print 7 " + &"} ".repeat(30))), "7\n");
+        assert_eq!(out(&("if 1 { ".repeat(60) + "print 7 " + &"} ".repeat(60))), "7\n");
     }
 
     #[test]
@@ -712,5 +1013,88 @@ mod tests {
             run_with("let a = f() + f() + f() + f() + f() + f() + f() + f() + f()", |_| 1).1.unwrap_err().kind,
             ErrorKind::TooManyCalls
         );
+    }
+
+    #[test]
+    fn functions() {
+        // Called before its definition; recursion; a call as a statement; implicit return 0.
+        let src = "print fact(5), fib(10), sq(3) + sq(4)\nfn fact(n) {\n  if n <= 1 { return 1 }\n  return n * fact(n - 1)\n}\nfn fib(n) { if n < 2 { return n } else { return fib(n - 1) + fib(n - 2) } }\nfn sq(x) { return x * x }\nfn hi() { print \"hi\" }\nhi()\nprint hi()";
+        assert_eq!(out(src), "120 55 25\nhi\nhi\n0\n");
+        // A loop inside a fn, left by return.
+        assert_eq!(
+            out(
+                "fn first_over(n) {\n  let i = 0\n  while 1 { if i * i > n { return i }; i = i + 1 }\n}\nprint first_over(50)"
+            ),
+            "8\n"
+        );
+    }
+
+    #[test]
+    fn function_variables() {
+        // Parameters and lets are the fn's own; the top level's can be read and changed.
+        let src = "let count = 0\nlet x = 100\nfn f(x) {\n  let y = x * 2\n  count = count + 1\n  return y\n}\nprint f(1), f(2), x, count\nfn g() { let x = 5; return x }\nprint g(), x";
+        assert_eq!(out(src), "2 4 100 2\n5 100\n");
+        // One fn does not see another's variables.
+        assert_eq!(
+            run("fn a() { let secret = 1; return b() }\nfn b() { return secret }\nprint a()").1.unwrap_err().kind,
+            ErrorKind::UnknownVariable
+        );
+        // A variable made inside a fn is gone after it.
+        assert_eq!(run("fn a() { let t = 1 }\na()\nprint t").1.unwrap_err().kind, ErrorKind::UnknownVariable);
+    }
+
+    #[test]
+    fn functions_and_calls_to_the_shell() {
+        // A fn that calls the shell, and a shell call that is given a fn's result.
+        let mut log = Vec::new();
+        let src = "fn blink(pin) {\n  gpio(pin, 1)\n  sleep(10)\n  return pin + 1\n}\nsleep(blink(3) * 2)";
+        let (_, r) = run_with(src, |c| {
+            log.push(std::format!("{}{:?}", c.name, c.args.as_slice()));
+            0
+        });
+        assert_eq!(r, Ok(()));
+        assert_eq!(log, ["gpio[Int(3), Int(1)]", "sleep[Int(10)]", "sleep[Int(8)]"]);
+    }
+
+    #[test]
+    fn function_errors() {
+        let kind = |src: &str| run(src).1.unwrap_err().kind;
+        assert_eq!(kind("fn f(a) { return a }\nprint f(1, 2)"), ErrorKind::WrongArgumentCount);
+        assert_eq!(kind("fn f(a, b) { return a }\nprint f(1)"), ErrorKind::WrongArgumentCount);
+        assert_eq!(kind("fn f(a) { return a + 1 }\nprint f(\"x\")"), ErrorKind::NotANumber);
+        assert_eq!(kind("if \"x\" { }"), ErrorKind::NotANumber);
+        assert_eq!(kind("print \"x\" < \"y\""), ErrorKind::NotANumber);
+        assert_eq!(kind("return 1"), ErrorKind::ReturnOutside);
+        assert_eq!(kind("if 1 { fn f() { } }"), ErrorKind::FnNotAtTop);
+        assert_eq!(kind("fn f() { }\nfn f() { }"), ErrorKind::SameFunctionTwice);
+        assert_eq!(kind("fn f(n) { return f(n + 1) }\nf(0)"), ErrorKind::TooDeep);
+        assert_eq!(run("let a = 1\nfn f( { }").1, Err(Error { kind: ErrorKind::Syntax, line: 2 }));
+    }
+
+    #[test]
+    fn reset_starts_over() {
+        let mut p = Program::new();
+        let a = "fn f(x) { return x }\nlet v = 1\nprint f(2)";
+        while p.step(a) != Ok(Step::Done) {}
+        p.reset();
+        // Nothing of the first program is left: not its fn, not its variable.
+        assert_eq!(p.step("print v").unwrap_err().kind, ErrorKind::UnknownVariable);
+        p.reset();
+        assert_eq!(p.step("print f(1)"), Ok(Step::Call));
+        assert_eq!(p.call().name.as_str(), "f");
+    }
+
+    #[test]
+    fn strings_as_values() {
+        let src = "let led = \"D2\"\nfn name(pin) { return pin }\nprint name(led), led == \"D2\", led != \"D2\", led == 2, \"a\" == \"a\"\nlet who = \"world\"\nprint \"hello\", who";
+        assert_eq!(out(src), "D2 1 0 0 1\nhello world\n");
+        // Passed on to the shell as strings.
+        let mut seen = Vec::new();
+        let (_, r) = run_with("fn on(pin) { gpio(pin, 1) }\nlet led = \"D2\"\non(led)", |c| {
+            seen.push(c.args.clone());
+            0
+        });
+        assert_eq!(r, Ok(()));
+        assert_eq!(seen[0].as_slice(), [Arg::Str(cut("D2")), Arg::Int(1)].as_slice());
     }
 }

@@ -25,7 +25,7 @@ use crate::hw::parse_pin;
 use crate::platform::{HwError, Pull, System};
 use crate::shell::{Shell, key_or_timeout_in};
 use crate::state::{BUTTON_SIGNAL, GAME_ACTIVE, SAMPLE};
-use crate::yeloka::{Arg, Call, LINE, Program, Step};
+use crate::yeloka::{Arg, Call, LINE, Step};
 
 /// Why a call could not be answered.
 enum CallError {
@@ -49,7 +49,7 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
     /// Runs a yeloka program from a file.
     pub(crate) async fn cmd_yeloka(&mut self, name: Option<&str>) {
         let Some(name) = name else {
-            out!(self.term, "usage: yeloka <file>   (a small language: let, print, if, while, {FUNCTIONS})\r\n");
+            out!(self.term, "usage: yeloka <file>   (a small language: let, print, if, while, fn, {FUNCTIONS})\r\n");
             return;
         };
         let read = match ember(&mut self.sys) {
@@ -71,12 +71,14 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
         // the LED.
         let owned_button = GAME_ACTIVE.swap(true, Ordering::Relaxed);
         BUTTON_SIGNAL.reset();
-        let mut program = Program::new();
+        self.bufs.program.reset();
         let mut steps = 0u32;
         loop {
-            // A run of steps with the source borrowed from the file buffer; the borrow ends
-            // with it, so a call can use the whole shell.
-            let src = core::str::from_utf8(&self.bufs.file[..n]).unwrap_or("");
+            // A run of steps with the source and the program borrowed from the static
+            // buffers; the borrow ends with it, so a call can use the whole shell.
+            let bufs = &mut *self.bufs;
+            let program = &mut bufs.program;
+            let src = core::str::from_utf8(&bufs.file[..n]).unwrap_or("");
             let step = loop {
                 match program.step(src) {
                     Ok(Step::Ran) => {
@@ -91,12 +93,12 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
             match step {
                 Ok(Step::Ran) => {}
                 Ok(Step::Printed) => {
-                    self.term.print(program.output()).await;
+                    self.term.print(self.bufs.program.output()).await;
                     self.term.print("\r\n").await;
                 }
-                Ok(Step::Call) => match self.yeloka_call(program.call()).await {
+                Ok(Step::Call) => match self.yeloka_call().await {
                     Ok(v) => {
-                        program.reply(v);
+                        self.bufs.program.reply(v);
                         // Calls count as steps, so a loop of nothing but calls gets checked too.
                         steps += 1;
                         if !steps.is_multiple_of(256) {
@@ -108,8 +110,8 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
                         break;
                     }
                     Err(e) => {
-                        let src = core::str::from_utf8(&self.bufs.file[..n]).unwrap_or("");
-                        let line = program.line(src);
+                        let program = &self.bufs.program;
+                        let line = program.line(core::str::from_utf8(&self.bufs.file[..n]).unwrap_or(""));
                         let call = program.call().name.as_str();
                         match e {
                             CallError::Unknown => {
@@ -152,7 +154,10 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
         }
     }
 
-    async fn yeloka_call(&mut self, call: &Call) -> Result<i32, CallError> {
+    /// Carries out the call the program is waiting on.
+    async fn yeloka_call(&mut self) -> Result<i32, CallError> {
+        // A copy (a few hundred bytes), so the call can use the whole shell.
+        let call: Call = self.bufs.program.call().clone();
         let args = call.args.as_slice();
         let int = |i: usize, usage| match args.get(i) {
             Some(&Arg::Int(v)) => Ok(v),

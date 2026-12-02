@@ -118,7 +118,7 @@ pub(crate) const FILE_COMMANDS: &[Command] = &[
     cmd("df", "", "how much room the files take"),
     cmd("edit", "<file>", "full-screen editor: arrows move, ^S saves, ^X quits"),
     cmd("format", "yes", "erase every file and start ember afresh"),
-    cmd("yeloka", "<file>", "run a yeloka program (.ylk): let, print, if/else, while, sleep(), gpio(), ..."),
+    cmd("yeloka", "<file>", "run a yeloka program (.ylk): let, print, if/else, while, fn, sleep(), gpio(), ..."),
     cmd("run", "<file> [args]", "run a script: a command per line, # comments, $1..$9 (or just: boot)"),
 ];
 
@@ -341,6 +341,8 @@ pub(crate) struct Bufs {
     pub script: [u8; crate::ember::MAX_SIZE],
     /// What `edit` is editing.
     pub text: crate::textedit::Text,
+    /// The yeloka program `yeloka` is running.
+    pub program: crate::yeloka::Program,
 }
 
 impl Bufs {
@@ -349,6 +351,7 @@ impl Bufs {
             file: [0; crate::ember::MAX_SIZE],
             script: [0; crate::ember::MAX_SIZE],
             text: crate::textedit::Text::empty(),
+            program: crate::yeloka::Program::new(),
         }
     }
 }

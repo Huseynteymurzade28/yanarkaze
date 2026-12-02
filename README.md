@@ -213,9 +213,10 @@ yanarkaze> autorun greet world; save   -> runs at every boot
 yanarkaze> run greet Ayse > out.txt    -> what it printed, in a file
 ```
 
-yeloka is a small language for scripts that need logic, just begun: integers, variables,
+yeloka is a small language for scripts that need logic, just begun: integers and strings,
+variables,
 `+ - * / %`, comparisons, `and` / `or` / `not`, `print`, `if` / `else if` / `else` and
-`while`, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
+`while`, functions, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
 program, so a loop that never ends is fine. Its files end in `.ylk`. It reaches the hardware
 through calls:
 
@@ -230,7 +231,20 @@ through calls:
 | `button()`                 | 1 if the button was pressed since it was last asked        |
 | `oled(...)`                | shows its arguments on the display, joined like `print`    |
 
-A pin is its name in quotes (`"PA5"`, `"GP16"`, `"A0"`) or its number.
+A pin is its name in quotes (`"PA5"`, `"GP16"`, `"A0"`) or its number. Strings can be kept
+in variables, passed around and compared with `==` / `!=`: `let led = "D2"`.
+
+Functions are defined with `fn`, at the top level, and can be called before their
+definition. Their parameters and `let`s are their own; the top level's variables can be read
+and changed. Without a `return` a function returns 0:
+
+```
+fn fact(n) {
+    if n <= 1 { return 1 }
+    return n * fact(n - 1)
+}
+print fact(10)                        # 3628800
+```
 
 ```
 # blink.ylk: blinks an LED on D2 until the button is pressed, then shows the temperature
