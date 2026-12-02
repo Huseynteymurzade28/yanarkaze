@@ -130,6 +130,7 @@ Files (ember, in flash: NUCLEO and the simulator):
   rm <file>...         delete files
   mv <file> <name>     rename a file
   df                   how much room the files take
+  recv <file> n crc    take a file of n bytes from the PC (tools/yanarkaze.py send)
   format yes           erase every file and start ember afresh
   run <file> [args]    run a script (or just type its name: boot runs boot.ynk, or boot.ylk)
   yeloka <file>        run a program in yeloka, the built-in language (early days)
@@ -288,6 +289,20 @@ while 1 {
     sleep(60000)
 }
 ```
+
+Programs and scripts can be written on the PC, in any editor, and sent to the board
+(the NUCLEO, or the simulator) over the same USB cable as the console. Close the terminal
+program first, since only one program can have the port:
+
+```sh
+tools/yanarkaze.py send blink.ylk            # -> received blink.ylk: 109 bytes
+tools/yanarkaze.py send blink.ylk --run      # and run it, showing what it prints (Ctrl+C stops)
+tools/yanarkaze.py send notes.md --as n.txt --port /dev/ttyACM0
+```
+
+It finds the port itself when there is one board plugged in, and needs only Python. It types
+`recv <file> <size> <crc32>` and sends the file as hex; the board keeps it only if all of it
+came and the checksum matches.
 
 The autorun is skipped after a watchdog reset, in case it is what hung the board. Settings
 are stored on the NUCLEO (last flash page) and in the simulator (`~/.yanarkaze-settings`, or

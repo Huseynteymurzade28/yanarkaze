@@ -1,5 +1,8 @@
-//! The file commands (`ls`, `cat`, `rm`, `mv`, `df`) and `>` / `>>` redirection, on ember.
+//! The file commands (`ls`, `cat`, `rm`, `mv`, `df`, `recv`) and `>` / `>>` redirection, on
+//! ember.
 
+use embassy_futures::select::{Either, select};
+use embassy_time::Timer;
 use embedded_io_async::{Read, Write};
 
 use crate::ember::{self, AreaFlash, Ember, FsError};
@@ -150,6 +153,77 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
         }
     }
 
+    /// `recv <file> <size> <crc32>`: takes a file from the PC (`tools/yanarkaze.py send`).
+    /// After `ready`, the file comes as hex (so no terminal or console between can change a
+    /// byte: line ends and control keys go through as two letters), whitespace ignored.
+    /// It is kept only if it is all there and its CRC-32 matches.
+    pub(crate) async fn cmd_recv<'a>(&mut self, mut args: impl Iterator<Item = &'a str>) {
+        const USAGE: &str = "usage: recv <file> <size> <crc32 in hex>   (tools/yanarkaze.py send does this)\r\n";
+        let (Some(name), Some(size), Some(crc), None) = (args.next(), args.next(), args.next(), args.next()) else {
+            self.term.print(USAGE).await;
+            return;
+        };
+        let (Ok(size), Ok(crc)) = (size.parse::<usize>(), u32::from_str_radix(crc, 16)) else {
+            self.term.print(USAGE).await;
+            return;
+        };
+        if !ember::valid_name(name) {
+            return self.fs_error(FsError::BadName).await;
+        }
+        if size > ember::MAX_SIZE {
+            out!(self.term, "recv: {size} bytes is too big (files are up to {} KB)\r\n", ember::MAX_SIZE / 1024);
+            return;
+        }
+        self.term.print("ready\r\n").await;
+        self.term.flush().await;
+        let mut got = 0;
+        let mut high: Option<u8> = None;
+        let mut chunk = [0u8; 64];
+        while got < size {
+            let n = match select(self.rx.read(&mut chunk), Timer::after_secs(3)).await {
+                Either::First(Ok(n)) if n > 0 => n,
+                Either::First(_) => continue,
+                Either::Second(()) => {
+                    out!(self.term, "recv: timed out after {got} of {size} bytes; nothing written\r\n");
+                    return;
+                }
+            };
+            for &c in &chunk[..n] {
+                let nibble = match c {
+                    b'0'..=b'9' => c - b'0',
+                    b'a'..=b'f' => c - b'a' + 10,
+                    b'A'..=b'F' => c - b'A' + 10,
+                    b' ' | b'\t' | b'\r' | b'\n' => continue,
+                    _ => {
+                        out!(self.term, "recv: not hex after {got} bytes; nothing written\r\n");
+                        return;
+                    }
+                };
+                match high.take() {
+                    None => high = Some(nibble),
+                    Some(h) if got < size => {
+                        self.bufs.file[got] = h << 4 | nibble;
+                        got += 1;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        let data = &self.bufs.file[..size];
+        if crc32(data) != crc {
+            self.term.print("recv: checksum mismatch (a byte was lost or changed); nothing written\r\n").await;
+            return;
+        }
+        let result = match ember(&mut self.sys) {
+            Ok(mut fs) => fs.write(name, data).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(()) => out!(self.term, "received {name}: {size} bytes\r\n"),
+            Err(e) => self.fs_error(e).await,
+        }
+    }
+
     pub(crate) async fn cmd_df(&mut self) {
         let result = match ember(&mut self.sys) {
             Ok(mut fs) => fs.list().await.map(|files| (files, fs.capacity())),
@@ -176,9 +250,29 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
     }
 }
 
+/// CRC-32 (IEEE, as zlib and Python's `zlib.crc32` work it out), bit by bit: no table to
+/// keep in flash, and fast enough for a few KB.
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { crc >> 1 ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crc32_matches_zlib() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b"hello\n"), 0x363A_3020);
+    }
 
     #[test]
     fn redirections() {
