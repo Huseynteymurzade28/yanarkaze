@@ -23,7 +23,10 @@
 //! the language answers them itself.
 //!
 //! Strings can be kept in variables, passed to calls and printed, and compared with `==` and
-//! `!=`, so a pin can have a name: `let led = "D2"`. They do no arithmetic.
+//! `!=`, so a pin can have a name: `let led = "D2"`. `+` with a string on either side joins
+//! (`"temp: " + t`); they do no other arithmetic. A string written in the program is only
+//! where it is in the source; a joined one is in a room of [`STRINGS`] bytes, which is
+//! compacted when it fills up (see [`Program::step`]).
 //!
 //! It runs straight from the source text (no syntax tree, so no heap), one statement per
 //! [`Program::step`], so the shell prints each line as it comes and a key stops a program
@@ -64,6 +67,8 @@ pub const MAX_ARGS: usize = 4;
 pub const LINE: usize = 128;
 /// The longest string given to the shell in a call; the rest is cut off.
 pub const ARG: usize = 64;
+/// The room for strings made by joining (`"temp: " + t`), all of them together.
+pub const STRINGS: usize = 1024;
 /// Function names are cut to this (the shell's are all shorter).
 const NAME: usize = 16;
 
@@ -84,6 +89,9 @@ pub enum ErrorKind {
     WrongArgumentCount,
     /// A string where a number is needed.
     NotANumber,
+    /// The strings made by joining do not fit in [`STRINGS`], even after the ones no longer
+    /// used have gone.
+    StringsFull,
     /// Not an error: a call is waiting for its reply. Never leaves [`Program::step`].
     Pending,
     /// Not an error: a call to a `fn` has just entered it. Never leaves [`Program::step`].
@@ -113,6 +121,7 @@ impl core::fmt::Display for Error {
             ErrorKind::ReturnOutside => "return outside a function",
             ErrorKind::WrongArgumentCount => "wrong number of arguments for this function",
             ErrorKind::NotANumber => "a string where a number is needed",
+            ErrorKind::StringsFull => "out of room for strings (1024 bytes for joined text)",
             ErrorKind::Pending | ErrorKind::Entered => "a call is waiting",
         };
         write!(f, "line {}: {what}", self.line)
@@ -163,13 +172,15 @@ impl From<f32> for Num {
     }
 }
 
-/// A value: a whole number, a float, or a string (where its text is in the source: strings
-/// are only ever written in the program, so they need no room of their own).
+/// A value: a whole number, a float, or a string. A string written in the program is where
+/// its text is in the source (it needs no room of its own); one made by joining is in
+/// [`Program::strings`]. Neither is ever empty as a `Joined`: an empty one is `Str(0, 0)`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Value {
     Int(i32),
     Float(f32),
     Str(usize, usize),
+    Joined(usize, usize),
 }
 
 impl Value {
@@ -177,8 +188,12 @@ impl Value {
         match self {
             Value::Int(n) => Ok(Num::Int(n)),
             Value::Float(x) => Ok(Num::Float(x)),
-            Value::Str(..) => Err(ErrorKind::NotANumber),
+            Value::Str(..) | Value::Joined(..) => Err(ErrorKind::NotANumber),
         }
+    }
+
+    fn is_str(self) -> bool {
+        matches!(self, Value::Str(..) | Value::Joined(..))
     }
 
     fn float(self) -> R<f32> {
@@ -271,6 +286,9 @@ pub struct Program {
     /// The `fn`s have been found (before the first step).
     scanned: bool,
     out: String<LINE>,
+    /// The text of the strings made by joining, one after another. When it is full, the
+    /// ones no variable or reply holds any more are dropped ([`Program::compact`]).
+    strings: heapless::Vec<u8, STRINGS>,
     /// The results of the calls the statements made so far, in order: the running
     /// statement's are from `reply_base` on, the ones below belong to statements waiting
     /// for a `fn` to return.
@@ -297,6 +315,7 @@ impl Program {
             fns: heapless::Vec::new(),
             scanned: false,
             out: String::new(),
+            strings: heapless::Vec::new(),
             replies: heapless::Vec::new(),
             reply_base: 0,
             again: false,
@@ -318,6 +337,7 @@ impl Program {
         self.fns.clear();
         self.scanned = false;
         self.out.clear();
+        self.strings.clear();
         self.replies.clear();
         self.reply_base = 0;
         self.again = false;
@@ -340,7 +360,16 @@ impl Program {
         self.again = false;
         self.statement = self.pos;
         self.calls = 0;
-        match (Interp { src, p: self }).step() {
+        let mut result = (Interp { src, p: self }).step();
+        if result == Err(ErrorKind::StringsFull) {
+            // Nothing the statement did has been kept (only whole statements change
+            // anything, and its calls' replies stay), so it can run again with more room.
+            self.compact();
+            self.pos = self.statement;
+            self.calls = 0;
+            result = (Interp { src, p: self }).step();
+        }
+        match result {
             Err(ErrorKind::Pending) => {
                 self.pos = self.statement;
                 self.again = true;
@@ -364,6 +393,40 @@ impl Program {
     /// The result of the call a [`Step::Call`] asked for.
     pub fn reply(&mut self, value: impl Into<Num>) {
         let _ = self.replies.push(value.into().into()); // there is room: `reply_slot` checked
+    }
+
+    /// Where the joined strings the variables and replies hold are.
+    fn joined(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.vars.iter().map(|v| v.2).chain(self.replies.iter().copied()).filter_map(|v| match v {
+            Value::Joined(a, b) => Some((a, b)),
+            _ => None,
+        })
+    }
+
+    /// Drops the joined strings that no variable or reply holds any more, moving the rest
+    /// down to the start of [`Program::strings`]. Between statements, those are all the
+    /// values there are.
+    fn compact(&mut self) {
+        let mut kept = 0;
+        let mut from = 0;
+        // Strings that start in the same place are one growing string (`t = s + "!"` grows
+        // `s` where it is): each is the start of the longest. Others never overlap.
+        loop {
+            // The lowest string still to move, and the end of the longest that starts there.
+            let Some(a) = self.joined().map(|(a, _)| a).filter(|&a| a >= from).min() else { break };
+            let b = self.joined().filter(|&(s, _)| s == a).map(|(_, e)| e).max().unwrap_or(a);
+            self.strings.copy_within(a..b, kept);
+            for v in self.vars.iter_mut().map(|v| &mut v.2).chain(self.replies.iter_mut()) {
+                if let Value::Joined(s, e) = *v
+                    && s == a
+                {
+                    *v = Value::Joined(kept, kept + e - s);
+                }
+            }
+            kept += b - a;
+            from = b;
+        }
+        self.strings.truncate(kept);
     }
 
     /// The 1-based source line the program is at (for the caller's own errors, about a call).
@@ -500,10 +563,10 @@ impl<'a> Interp<'a, '_> {
         };
         self.next();
         let r = self.sum()?;
-        if let ("==" | "!=", Value::Str(..), _) | ("==" | "!=", _, Value::Str(..)) = (op, l, r) {
+        if matches!(op, "==" | "!=") && (l.is_str() || r.is_str()) {
             // Strings are equal when their text is; a string never equals a number.
-            let same = match (l, r) {
-                (Value::Str(a, b), Value::Str(c, d)) => self.src[a..b] == self.src[c..d],
+            let same = match (self.text(l), self.text(r)) {
+                (Some(a), Some(b)) => a == b,
                 _ => false,
             };
             return Ok(Value::from(same == (op == "==")));
@@ -535,7 +598,7 @@ impl<'a> Interp<'a, '_> {
             };
             self.next();
             let r = self.product()?;
-            v = arith(op, v, r)?;
+            v = if op == "+" && (v.is_str() || r.is_str()) { self.join(v, r)? } else { arith(op, v, r)? };
         }
     }
 
@@ -578,6 +641,53 @@ impl<'a> Interp<'a, '_> {
         }
     }
 
+    /// A string's text; `None` for a number.
+    fn text(&self, v: Value) -> Option<&str> {
+        text(self.src, &self.p.strings, v)
+    }
+
+    /// `l + r` with a string on either side: the two joined, a number written as `print`
+    /// writes it (`"temp: " + 23.4` is `"temp: 23.4"`).
+    fn join(&mut self, l: Value, r: Value) -> R<Value> {
+        // A string at the end of the room grows where it is: `s = s + "x"` copies only "x".
+        let start = match l {
+            Value::Joined(a, b) if b == self.p.strings.len() => a,
+            _ => {
+                let start = self.p.strings.len();
+                self.push_text(l)?;
+                start
+            }
+        };
+        self.push_text(r)?;
+        let end = self.p.strings.len();
+        Ok(if end == start { Value::Str(0, 0) } else { Value::Joined(start, end) })
+    }
+
+    /// Adds a value's text to the end of the strings.
+    fn push_text(&mut self, v: Value) -> R<()> {
+        let mut num: String<32> = String::new();
+        let (a, b, joined) = match v {
+            Value::Str(a, b) => (a, b, false),
+            Value::Joined(a, b) => (a, b, true),
+            Value::Int(n) => {
+                let _ = write!(num, "{n}");
+                return self.p.strings.extend_from_slice(num.as_bytes()).map_err(|_| ErrorKind::StringsFull);
+            }
+            Value::Float(x) => {
+                write_float(&mut num, x);
+                return self.p.strings.extend_from_slice(num.as_bytes()).map_err(|_| ErrorKind::StringsFull);
+            }
+        };
+        if self.p.strings.len() + (b - a) > STRINGS {
+            return Err(ErrorKind::StringsFull);
+        }
+        for i in a..b {
+            let c = if joined { self.p.strings[i] } else { self.src.as_bytes()[i] };
+            let _ = self.p.strings.push(c); // room: checked above
+        }
+        Ok(())
+    }
+
     /// Where a slice of the source starts in it.
     fn offset(&self, part: &str) -> usize {
         part.as_ptr() as usize - self.src.as_ptr() as usize
@@ -616,7 +726,7 @@ impl<'a> Interp<'a, '_> {
             .map(|&v| match v {
                 Value::Int(n) => Arg::Int(n),
                 Value::Float(x) => Arg::Float(x),
-                Value::Str(a, b) => Arg::Str(cut(&self.src[a..b])),
+                Value::Str(..) | Value::Joined(..) => Arg::Str(cut(self.text(v).unwrap_or(""))),
             })
             .collect();
         self.p.call = Call { name: cut(name), args };
@@ -881,8 +991,8 @@ impl<'a> Interp<'a, '_> {
                                 let _ = write!(self.p.out, "{n}");
                             }
                             Value::Float(x) => write_float(&mut self.p.out, x),
-                            Value::Str(a, b) => {
-                                let s = &self.src[a..b];
+                            v @ (Value::Str(..) | Value::Joined(..)) => {
+                                let s = text(self.src, &self.p.strings, v).unwrap_or("");
                                 let room = LINE - self.p.out.len();
                                 let _ = self.p.out.push_str(&s[..floor_char(s, room)]);
                             }
@@ -919,6 +1029,16 @@ impl<'a> Interp<'a, '_> {
             _ => return Err(ErrorKind::Syntax),
         }
         Ok(Step::Ran)
+    }
+}
+
+/// A string's text, in the source or among the joined strings; `None` for a number.
+fn text<'s>(src: &'s str, strings: &'s [u8], v: Value) -> Option<&'s str> {
+    match v {
+        Value::Str(a, b) => Some(&src[a..b]),
+        // Only ever whole `str`s are put there, so this never fails.
+        Value::Joined(a, b) => core::str::from_utf8(&strings[a..b]).ok(),
+        _ => None,
     }
 }
 
@@ -1190,7 +1310,7 @@ mod tests {
         let kind = |src: &str| run(src).1.unwrap_err().kind;
         assert_eq!(kind("fn f(a) { return a }\nprint f(1, 2)"), ErrorKind::WrongArgumentCount);
         assert_eq!(kind("fn f(a, b) { return a }\nprint f(1)"), ErrorKind::WrongArgumentCount);
-        assert_eq!(kind("fn f(a) { return a + 1 }\nprint f(\"x\")"), ErrorKind::NotANumber);
+        assert_eq!(kind("fn f(a) { return a * 2 }\nprint f(\"x\")"), ErrorKind::NotANumber);
         assert_eq!(kind("if \"x\" { }"), ErrorKind::NotANumber);
         assert_eq!(kind("print \"x\" < \"y\""), ErrorKind::NotANumber);
         assert_eq!(kind("return 1"), ErrorKind::ReturnOutside);
@@ -1241,7 +1361,7 @@ mod tests {
         let src = "fn area(r) { return 3.14159 * r * r }\nlet a = area(2)\nprint a > 12.56 and a < 12.57, int(a)";
         assert_eq!(out(src), "1 12\n");
         assert_eq!(run("print 1.0 / 0").1.unwrap_err().kind, ErrorKind::DivideByZero);
-        assert_eq!(run("print 2.5 + \"x\"").1.unwrap_err().kind, ErrorKind::NotANumber);
+        assert_eq!(run("print 2.5 - \"x\"").1.unwrap_err().kind, ErrorKind::NotANumber);
         // `7.` is not a float: the dot needs a digit after it.
         assert_eq!(run("print 7.").1.unwrap_err().kind, ErrorKind::Syntax);
     }
@@ -1267,5 +1387,44 @@ mod tests {
         assert_eq!(r, Ok(()));
         assert_eq!(o, "23.4 23\n");
         assert_eq!(seen[1].args.as_slice(), [Arg::Str(cut("D3")), Arg::Float(46.8)].as_slice());
+    }
+
+    #[test]
+    fn joining_strings() {
+        // A string on either side of `+` joins; numbers are written as `print` writes them.
+        let src = "let t = 23.4\nprint \"temp: \" + t + \" C\", 1 + 2 + \"x\", \"x\" + 1 + 2, \"\" + \"\" == \"\"";
+        assert_eq!(out(src), "temp: 23.4 C 3x x12 1\n");
+        // Joined strings are kept, compared and passed on like written ones.
+        let src =
+            "fn greet(who) { return \"hi \" + who }\nlet g = greet(\"ayse\")\nprint g, g == \"hi ayse\", g != \"hi\"";
+        assert_eq!(out(src), "hi ayse 1 1\n");
+        let mut seen = Vec::new();
+        let (_, r) = run_with("let n = 7\noled(\"n=\" + n)", |c| {
+            seen.push(c.args.clone());
+            0
+        });
+        assert_eq!(r, Ok(()));
+        assert_eq!(seen[0].as_slice(), [Arg::Str(cut("n=7"))].as_slice());
+        assert_eq!(run("print \"a\" - 1").1.unwrap_err().kind, ErrorKind::NotANumber);
+    }
+
+    #[test]
+    fn strings_that_are_no_longer_used_make_room() {
+        // Far more than 1024 bytes are joined in all; only the live ones are kept.
+        let src = "let keep = \"k\" + 1\nlet i = 0\nwhile i < 500 {\n  let s = \"line \" + i + \": \" + i * i\n  i = i + 1\n}\nprint s, keep";
+        assert_eq!(out(src), "line 499: 249001 k1\n");
+        // Growing a string at the end of the room copies nothing; past the room, it stops.
+        let src = "let s = \"\"\nlet i = 0\nwhile i < 110 { s = s + \"0123456789\"; i = i + 1 }\nprint s == s, i";
+        assert_eq!(run(src).1.unwrap_err().kind, ErrorKind::StringsFull);
+        let src = "let s = \"\"\nlet i = 0\nwhile i < 50 { s = s + \"0123456789\"; i = i + 1 }\nlet t = s + \"!\"\nprint i, t == s + \"!\"";
+        assert_eq!(out(src), "50 1\n");
+    }
+
+    #[test]
+    fn strings_that_share_a_start_move_together() {
+        // `t` grows `s` where it is; then garbage fills the room, and compacting must keep
+        // both whole.
+        let src = "let s = \"ab\" + 1\nlet t = s + \"cd\"\nlet u = t + \"ef\"\nlet i = 0\nwhile i < 300 { let g = \"garbage \" + i; i = i + 1 }\nprint s, t, u";
+        assert_eq!(out(src), "ab1 ab1cd ab1cdef\n");
     }
 }

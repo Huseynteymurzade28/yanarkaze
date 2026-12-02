@@ -231,7 +231,10 @@ through calls:
 | `oled(...)`                | shows its arguments on the display, joined like `print`    |
 
 A pin is its name in quotes (`"PA5"`, `"GP16"`, `"A0"`) or its number. Strings can be kept
-in variables, passed around and compared with `==` / `!=`: `let led = "D2"`.
+in variables, passed around and compared with `==` / `!=`: `let led = "D2"`. `+` with a
+string on either side joins, writing numbers the way `print` does:
+`oled("temp: " + temp() + " C")`. Joined strings share 1 KB; the ones no longer in use are
+cleared away when it fills up.
 
 Numbers are whole (`7`) or floats (`7.0`, `0.25`). Two whole numbers give a whole number, so
 `7 / 2` is 3; a float on either side gives a float, so `7.0 / 2` is 3.5. A whole float prints
