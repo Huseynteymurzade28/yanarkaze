@@ -83,6 +83,15 @@ impl Editor {
         self.cursor
     }
 
+    /// Drops the newest history entry if `matches` says so: for a line that held a
+    /// password (`wifi join name password`).
+    pub fn forget_last_if(&mut self, matches: impl Fn(&str) -> bool) {
+        if self.history.last().is_some_and(|h| matches(h)) {
+            self.history.pop();
+            self.browse = self.history.len();
+        }
+    }
+
     /// The history, oldest first.
     pub fn history(&self) -> impl Iterator<Item = &str> {
         self.history.iter().map(|h| h.as_str())

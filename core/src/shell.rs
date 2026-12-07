@@ -110,6 +110,11 @@ pub(crate) const HW_COMMANDS: &[Command] = &[
     },
 ];
 
+pub(crate) const NET_COMMANDS: &[Command] = &[Command {
+    completions: &["scan", "join", "status", "off"],
+    ..cmd("wifi", "<action>", "scan | join [name] | status | off; once joined: telnet <ip> for this shell")
+}];
+
 pub(crate) const FILE_COMMANDS: &[Command] = &[
     cmd("ls", "", "list the files (ember, in flash)"),
     cmd("cat", "<file>...", "print files"),
@@ -147,10 +152,16 @@ pub(crate) const FUN_COMMANDS: &[Command] = &[
 
 /// Names of every command, in help order (for tab completion of the first word).
 /// Every command table, in help order.
-const SECTIONS: [(&str, &[Command]); 4] =
-    [("System:", SYSTEM_COMMANDS), ("Files:", FILE_COMMANDS), ("Hardware:", HW_COMMANDS), ("Fun:", FUN_COMMANDS)];
+const SECTIONS: [(&str, &[Command]); 5] = [
+    ("System:", SYSTEM_COMMANDS),
+    ("Files:", FILE_COMMANDS),
+    ("Hardware:", HW_COMMANDS),
+    ("Network:", NET_COMMANDS),
+    ("Fun:", FUN_COMMANDS),
+];
 
-const COMMAND_COUNT: usize = SYSTEM_COMMANDS.len() + FILE_COMMANDS.len() + HW_COMMANDS.len() + FUN_COMMANDS.len();
+const COMMAND_COUNT: usize =
+    SYSTEM_COMMANDS.len() + FILE_COMMANDS.len() + HW_COMMANDS.len() + NET_COMMANDS.len() + FUN_COMMANDS.len();
 
 /// Names of every command, in help order (for tab completion of the first word).
 const COMMAND_NAMES: [&str; COMMAND_COUNT] = {
@@ -311,7 +322,7 @@ pub struct Shell<S: System, R: Read, W: Write> {
     pub(crate) rx: R,
     pub(crate) term: Term<W>,
     pub(crate) spawner: Spawner,
-    editor: Editor,
+    pub(crate) editor: Editor,
     /// Last level written to each pin by `gpio`, for `gpio <pin> toggle`.
     pub(crate) gpio_levels: u64,
     pub(crate) oled: Display,
@@ -884,6 +895,7 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
             "adc" => self.cmd_adc(args).await,
             "knob" => self.cmd_knob(args).await,
             "i2c" => self.cmd_i2c(args).await,
+            "wifi" => self.cmd_wifi(rest).await,
             "env" => self.cmd_env(args).await,
             "plot" => self.cmd_plot(args).await,
             "ls" => self.cmd_ls().await,

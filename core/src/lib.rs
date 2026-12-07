@@ -23,6 +23,7 @@ mod hw;
 mod keys;
 mod log;
 mod logcmd;
+mod net;
 mod oled;
 mod rgb;
 mod scope;
@@ -44,8 +45,8 @@ pub mod shell;
 pub mod watchdog;
 
 pub use platform::{
-    Area, BoardInfo, Button, HwError, Led, MemRegion, PinInfo, PinStyle, Pull, Reading, Sensor, Slept, System, Wake,
-    Watchdog,
+    Area, BoardInfo, Button, HwError, Led, MemRegion, NetError, PinInfo, PinStyle, Pull, Reading, Sensor, Slept,
+    System, Wake, Watchdog, WifiNetwork, WifiState, WifiStatus,
 };
 pub use state::set_alert_limit_c;
 

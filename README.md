@@ -479,6 +479,12 @@ I2C on GPIO21 (SDA) and GPIO22 (SCL). The files (384 KB), the temperature log an
 saved settings live at the end of the 4 MB flash, so reflashing the program keeps them.
 The die temperature comes from the chip's own sensor, uncalibrated: it reads high.
 
+WiFi (2.4 GHz, WPA/WPA2 with a password, or open): `wifi scan`, `wifi join <name>` (it asks
+the password without showing it; `wifi join "Cafe Wifi" pass` works too), `wifi status`,
+`wifi off`. A network joined is remembered and joined again at boot. Once the board has an
+address, `telnet <ip>` reaches the same shell over the network. Networks that want a user
+name (WPA2-Enterprise) or a login page cannot be joined; a phone hotspot can.
+
 ### ESP32-C3
 
 Requires `rustup target add riscv32imc-unknown-none-elf` and

@@ -146,6 +146,83 @@ pub struct Slept {
     pub woke_by: Wake,
 }
 
+/// A WiFi network found by [`System::wifi_scan`].
+#[derive(Clone, Debug)]
+pub struct WifiNetwork {
+    pub ssid: String<32>,
+    /// Signal strength in dBm: -50 is strong, -80 weak.
+    pub rssi: i8,
+    pub channel: u8,
+    /// No password needed.
+    pub open: bool,
+    /// Asks for a user name as well (WPA2-Enterprise), which `wifi join` cannot do.
+    pub enterprise: bool,
+}
+
+/// Where the WiFi connection stands, for `wifi status`.
+#[derive(Clone, Debug)]
+pub struct WifiStatus {
+    pub state: WifiState,
+    /// The network joined or being joined; empty when there is none.
+    pub ssid: String<32>,
+    /// The signal of the network joined, in dBm.
+    pub rssi: Option<i8>,
+    /// The TCP port the shell listens on, once there is an address.
+    pub shell_port: Option<u16>,
+    /// Whether someone is using the shell over the network right now.
+    pub client: bool,
+    /// Whether the board joins `ssid` by itself at boot.
+    pub remembered: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WifiState {
+    Off,
+    /// Joining, or waiting for an address; it keeps trying after a lost connection.
+    Joining,
+    /// On the network with this IPv4 address.
+    Up([u8; 4]),
+}
+
+/// Why a WiFi operation failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetError {
+    /// The board has no WiFi.
+    Unsupported,
+    /// No network by that name answered.
+    NotFound,
+    /// The network turned the password down.
+    WrongPassword,
+    /// Joined, but no address came from the router (DHCP).
+    NoAddress,
+    /// `wifi join` with no name, and no network remembered.
+    NothingSaved,
+    /// The name or the password is too long (32 and 64 bytes at most).
+    TooLong,
+    /// The network wants a user name too (WPA2-Enterprise), which the board cannot do.
+    Enterprise,
+    /// Anything else the radio reported.
+    Failed,
+}
+
+impl fmt::Display for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            NetError::Unsupported => "this board has no WiFi",
+            NetError::NotFound => "no network by that name answered (check the name; 'wifi scan' lists them)",
+            NetError::WrongPassword => "the network turned the password down",
+            NetError::NoAddress => "joined, but the router gave no address (DHCP)",
+            NetError::NothingSaved => "no network remembered yet: wifi join <name> <password>",
+            NetError::TooLong => "the name can be 32 bytes and the password 64 at most",
+            NetError::Enterprise => {
+                "this network asks for a user name as well (WPA2-Enterprise, like an ID number and a \
+                 password), which the board cannot do; a phone hotspot works"
+            }
+            NetError::Failed => "the radio could not do that",
+        })
+    }
+}
+
 /// Everything else the shell needs from the platform.
 pub trait System {
     fn info(&self) -> &BoardInfo;
@@ -355,6 +432,31 @@ pub trait System {
     /// empty slice just erases them.
     fn settings_store(&mut self, _data: &[u8]) -> Result<(), HwError> {
         Err(HwError::Unsupported)
+    }
+
+    // -- WiFi. Optional: the defaults say the board has none.
+
+    /// Looks for networks and fills `out`, strongest first.
+    async fn wifi_scan(&mut self, _out: &mut heapless::Vec<WifiNetwork, 16>) -> Result<(), NetError> {
+        Err(NetError::Unsupported)
+    }
+
+    /// Joins `network` (name, password; an empty password for an open network), or the
+    /// remembered one for `None`, and waits for an address. The board remembers a network
+    /// it joined and joins it by itself at boot.
+    async fn wifi_join(&mut self, _network: Option<(&str, &str)>) -> Result<[u8; 4], NetError> {
+        Err(NetError::Unsupported)
+    }
+
+    /// Where the connection stands; `None` if the board has no WiFi.
+    fn wifi_status(&mut self) -> Option<WifiStatus> {
+        None
+    }
+
+    /// Leaves the network and stops joining it at boot (it stays remembered for
+    /// `wifi join` with no arguments).
+    async fn wifi_off(&mut self) -> Result<(), NetError> {
+        Err(NetError::Unsupported)
     }
 
     /// Blocks forever without yielding to the executor, so the watchdog fires.

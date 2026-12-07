@@ -31,12 +31,17 @@ use esp_hal::peripherals::{ADC1, GPIO32, GPIO33, GPIO34, GPIO35, GPIO36, GPIO39,
 use esp_hal::rng::Rng;
 use esp_hal::time::{Duration, Rate};
 use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
-use esp_hal::uart::{self, Uart, UartRx, UartTx};
+use esp_hal::uart::{self, Uart};
 use esp_hal::{Async, Blocking, efuse};
 use esp_storage::FlashStorage;
 use heapless::String;
 use static_cell::StaticCell;
-use yanarkaze_core::{Area, BoardInfo, Button, HwError, Led, MemRegion, PinInfo, Reading, Sensor, System, Watchdog};
+use yanarkaze_core::{
+    Area, BoardInfo, Button, HwError, Led, MemRegion, NetError, PinInfo, Reading, Sensor, System, Watchdog,
+    WifiNetwork, WifiStatus,
+};
+
+mod wifi;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -115,6 +120,24 @@ const LOG_PAGES: u32 = 16;
 const SETTINGS_OFFSET: u32 = FLASH_SIZE - SECTOR;
 const LOG_OFFSET: u32 = SETTINGS_OFFSET - LOG_PAGES * SECTOR;
 const FILES_OFFSET: u32 = LOG_OFFSET - FILES_PAGES * SECTOR;
+/// The remembered WiFi network, in the sector below the files: "YWF1", joined at boot (0 or
+/// 1), the name's length, the password's length, a spare byte, the name (32 bytes), the
+/// password (64 bytes).
+const WIFI_OFFSET: u32 = FILES_OFFSET - SECTOR;
+const WIFI_MAGIC: &[u8; 4] = b"YWF1";
+const WIFI_RECORD: usize = 104;
+
+/// The network remembered in flash, if there is one, and whether to join it at boot.
+fn wifi_load(flash: &mut FlashStorage) -> Option<(wifi::Network, bool)> {
+    let mut record = [0u8; WIFI_RECORD];
+    flash.read(WIFI_OFFSET, &mut record).ok()?;
+    if &record[..4] != WIFI_MAGIC || record[5] as usize > 32 || record[6] as usize > 64 {
+        return None;
+    }
+    let ssid = core::str::from_utf8(&record[8..8 + record[5] as usize]).ok()?;
+    let password = core::str::from_utf8(&record[40..40 + record[6] as usize]).ok()?;
+    Some((wifi::Network::new(ssid, password).ok()?, record[4] == 1))
+}
 /// Where the program starts: the app partition of espflash's default partition table.
 const APP_OFFSET: u32 = 0x1_0000;
 
@@ -371,6 +394,10 @@ struct EspSystem {
     pwm: [Option<u8>; PWM_SLOTS],
     /// Kept so LEDC stays clocked.
     _ledc: esp_hal::ledc::Ledc<'static>,
+    /// Whether the radio started; without it there is no WiFi task to ask.
+    wifi_up: bool,
+    /// The network remembered in flash, and whether it is joined at boot.
+    wifi_saved: Option<(wifi::Network, bool)>,
 }
 
 impl EspSystem {
@@ -381,6 +408,33 @@ impl EspSystem {
             None if is_adc => Err(HwError::WrongPin),
             None => Err(HwError::NoSuchPin),
         }
+    }
+
+    /// Remembers `net` in flash (and whether to join it at boot).
+    fn wifi_remember(&mut self, net: wifi::Network, at_boot: bool) {
+        self.wifi_saved = Some((net.clone(), at_boot));
+        if !AREAS_FREE.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut record = [0xFFu8; WIFI_RECORD];
+        record[..4].copy_from_slice(WIFI_MAGIC);
+        record[4] = at_boot as u8;
+        record[5] = net.ssid.len() as u8;
+        record[6] = net.password.len() as u8;
+        record[8..8 + net.ssid.len()].copy_from_slice(net.ssid.as_bytes());
+        record[40..40 + net.password.len()].copy_from_slice(net.password.as_bytes());
+        if self.flash.erase(WIFI_OFFSET, WIFI_OFFSET + SECTOR).is_ok() {
+            let _ = self.flash.write_nor(WIFI_OFFSET, &record);
+        }
+    }
+
+    /// Asks the WiFi task to do `command` and waits for its answer.
+    async fn wifi_ask(&mut self, command: wifi::Command) -> Result<wifi::Reply, NetError> {
+        if !self.wifi_up {
+            return Err(NetError::Failed);
+        }
+        wifi::COMMANDS.send(command).await;
+        Ok(wifi::REPLIES.receive().await)
     }
 
     /// Hands a pin back to the GPIO block after it was used for PWM, and frees its channel.
@@ -595,6 +649,54 @@ impl System for EspSystem {
         self.flash.erase(addr, addr + SECTOR).map_err(|_| HwError::Bus)
     }
 
+    async fn wifi_scan(&mut self, out: &mut heapless::Vec<WifiNetwork, 16>) -> Result<(), NetError> {
+        match self.wifi_ask(wifi::Command::Scan).await? {
+            wifi::Reply::Scanned(found) => {
+                *out = found;
+                Ok(())
+            }
+            wifi::Reply::Failed(e) => Err(e),
+            _ => Err(NetError::Failed),
+        }
+    }
+
+    async fn wifi_join(&mut self, network: Option<(&str, &str)>) -> Result<[u8; 4], NetError> {
+        let net = match network {
+            Some((ssid, password)) => wifi::Network::new(ssid, password)?,
+            None => self.wifi_saved.as_ref().map(|(net, _)| net.clone()).ok_or(NetError::NothingSaved)?,
+        };
+        match self.wifi_ask(wifi::Command::Join(net.clone())).await? {
+            wifi::Reply::Joined(ip) => {
+                self.wifi_remember(net, true);
+                Ok(ip)
+            }
+            wifi::Reply::Failed(NetError::NoAddress) => {
+                self.wifi_remember(net, true);
+                Err(NetError::NoAddress)
+            }
+            wifi::Reply::Failed(e) => Err(e),
+            _ => Err(NetError::Failed),
+        }
+    }
+
+    fn wifi_status(&mut self) -> Option<WifiStatus> {
+        let mut status = wifi::status();
+        status.remembered = self.wifi_saved.as_ref().is_some_and(|(_, at_boot)| *at_boot);
+        // When off, the name shown is the remembered network's (not one that failed to join).
+        if status.state == yanarkaze_core::WifiState::Off {
+            status.ssid = self.wifi_saved.as_ref().map(|(net, _)| net.ssid.clone()).unwrap_or_default();
+        }
+        Some(status)
+    }
+
+    async fn wifi_off(&mut self) -> Result<(), NetError> {
+        self.wifi_ask(wifi::Command::Off).await?;
+        if let Some((net, _)) = self.wifi_saved.take() {
+            self.wifi_remember(net, false);
+        }
+        Ok(())
+    }
+
     fn settings_load(&mut self, buf: &mut [u8]) -> Result<(), HwError> {
         let n = buf.len().min(SECTOR as usize);
         self.flash.read(SETTINGS_OFFSET, &mut buf[..n]).map_err(|_| HwError::Bus)
@@ -622,7 +724,7 @@ impl System for EspSystem {
 // ---------------------------------------------------------------------------
 
 #[embassy_executor::task]
-async fn shell_task(sys: EspSystem, rx: UartRx<'static, Async>, tx: UartTx<'static, Async>, spawner: Spawner) {
+async fn shell_task(sys: EspSystem, rx: wifi::ConsoleRx, tx: wifi::ConsoleTx, spawner: Spawner) {
     yanarkaze_core::shell::run(sys, rx, tx, spawner).await
 }
 
@@ -649,6 +751,9 @@ async fn watchdog_task(watchdog: EspWatchdog) {
 #[esp_rtos::main]
 async fn main(spawner: Spawner) {
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
+
+    // The WiFi driver allocates; its heap sits in the RAM the ROM bootloader used (DRAM2).
+    esp_alloc::heap_allocator!(#[unsafe(link_section = ".dram2_uninit")] size: 98_000);
 
     let timg0 = TimerGroup::new(p.TIMG0);
     esp_rtos::start(timg0.timer0, p.FROM_CPU_INTR0);
@@ -706,11 +811,33 @@ async fn main(spawner: Spawner) {
     );
 
     let mut flash = FlashStorage::new(p.FLASH);
-    AREAS_FREE.store(image_end(&mut flash).is_some_and(|end| end <= FILES_OFFSET), Ordering::Relaxed);
+    AREAS_FREE.store(image_end(&mut flash).is_some_and(|end| end <= WIFI_OFFSET), Ordering::Relaxed);
 
     // LEDC for PWM; its low-speed half counts APB too.
     let ledc = esp_hal::ledc::Ledc::new(p.LEDC);
     LEDC::regs().conf().write(|w| w.apb_clk_sel().set_bit());
+
+    // WiFi: the radio, the network stack on top of it, and the shell over telnet.
+    let wifi_saved = wifi_load(&mut flash);
+    let wifi_up = match esp_radio::wifi::WifiController::new(p.WIFI, Default::default()) {
+        Ok(controller) => {
+            let rng = Rng::new();
+            let seed = (rng.random() as u64) << 32 | rng.random() as u64;
+            static RESOURCES: StaticCell<embassy_net::StackResources<4>> = StaticCell::new();
+            let (stack, runner) = embassy_net::new(
+                esp_radio::wifi::Interface::station(),
+                embassy_net::Config::dhcpv4(Default::default()),
+                RESOURCES.init(embassy_net::StackResources::new()),
+                seed,
+            );
+            let at_boot = wifi_saved.as_ref().filter(|(_, at_boot)| *at_boot).map(|(net, _)| net.clone());
+            spawner.spawn(wifi::net_task(runner).unwrap());
+            spawner.spawn(wifi::wifi_task(controller, stack, at_boot).unwrap());
+            spawner.spawn(wifi::telnet_task(stack).unwrap());
+            true
+        }
+        Err(_) => false,
+    };
 
     let sys = EspSystem {
         rng: Rng::new(),
@@ -722,9 +849,12 @@ async fn main(spawner: Spawner) {
         i2c_config,
         pwm: [None; PWM_SLOTS],
         _ledc: ledc,
+        wifi_up,
+        wifi_saved,
     };
 
-    spawner.spawn(shell_task(sys, rx, tx, spawner).unwrap());
+    spawner.spawn(wifi::uart_rx_task(rx).unwrap());
+    spawner.spawn(shell_task(sys, wifi::ConsoleRx, wifi::ConsoleTx(tx), spawner).unwrap());
     spawner.spawn(led_task(led).unwrap());
     spawner.spawn(button_task(button).unwrap());
     spawner.spawn(sensor_task(sensor).unwrap());
