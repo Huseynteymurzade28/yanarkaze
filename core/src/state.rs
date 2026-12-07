@@ -119,6 +119,12 @@ pub fn alert_limit_c() -> f32 {
     ALERT_MILLI_C.load(Ordering::Relaxed) as f32 / 1000.0
 }
 
+/// Sets the temperature alert threshold, as `alert` does. A board whose die runs warm calls
+/// it at boot, so the default 32 C does not raise an alert from the start.
+pub fn set_alert_limit_c(c: f32) {
+    ALERT_MILLI_C.store((c * 1000.0) as i32, Ordering::Relaxed);
+}
+
 /// Per-task wakeup counters, shown by the `ps` command.
 pub struct TaskStat {
     pub name: &'static str,

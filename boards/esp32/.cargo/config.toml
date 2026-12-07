@@ -1,0 +1,12 @@
+# Needs the Xtensa toolchain and espflash:
+#   cargo install espup espflash --locked && espup install --targets esp32
+#   . ~/export-esp.sh
+[target.xtensa-esp32-none-elf]
+runner = "espflash flash --monitor"
+rustflags = ["-C", "link-arg=-nostartfiles", "-C", "link-arg=-Wl,-Tlinkall.x"]
+
+[build]
+target = "xtensa-esp32-none-elf"
+
+[unstable]
+build-std = ["core"]

@@ -6,7 +6,7 @@
     tools/yanarkaze.py ls
     (each also takes [--port PORT] [--baud N])
 
-send   puts a file on the board (in ember: the NUCLEO and the simulator have files), so a
+send   puts a file on the board (in ember: the NUCLEO, the ESP32 and the simulator have files), so a
        .ylk or .ynk can be written in any editor on the PC. --as gives it another name on
        the board; --run runs it afterwards and shows what it prints (Ctrl+C stops it).
 get    brings a file from the board, byte for byte (a log, say), into the current folder
@@ -141,22 +141,32 @@ def run(link, name):
     """Runs `name` on the board, showing what it prints until the prompt comes back."""
     link.write(f"run {name}\r".encode())
     out = sys.stdout.buffer
+    # The last, unfinished line is held back: if it turns out to be the prompt, it is not shown.
+    held = b""
     try:
         while True:
             data = link.read_some(0.2)
             if not data:
                 continue
             link.seen = ANSI.sub(b"", link.seen + data)
-            out.write(data)
-            out.flush()
+            held += data
             # The echo of the command line comes first; the prompt after it means it ended.
             i = link.seen.find(f"run {name}".encode())
             if i >= 0 and link.seen.find(PROMPT, i) >= 0:
+                out.write(held[: held.rfind(b"\n") + 1])
+                out.flush()
                 return
+            cut = held.rfind(b"\n") + 1
+            out.write(held[:cut])
+            out.flush()
+            held = held[cut:]
     except KeyboardInterrupt:
         link.write(b"q")  # any key stops a program or script
-        link.wait_for(PROMPT, timeout=3.0, echo=lambda d: (out.write(d), out.flush()))
-        print()
+        got = [held]
+        link.wait_for(PROMPT, timeout=3.0, echo=got.append)
+        tail = b"".join(got)
+        out.write(tail[: tail.rfind(b"\n") + 1])
+        out.flush()
 
 
 def find_port():

@@ -8,7 +8,7 @@
 
 A tiny async operating system written in Rust on top of the [Embassy](https://embassy.dev)
 executor. The same shell, tasks and commands run on an STM32, an RP2040, an nRF52840, an
-ESP32-C3, and even in your desktop terminal.
+ESP32, an ESP32-C3, and even in your desktop terminal.
 
 ## Platforms
 
@@ -19,6 +19,7 @@ ESP32-C3, and even in your desktop terminal.
 | Raspberry Pi Pico        | RP2040, Cortex-M0+ 125 MHz     | native USB (CDC-ACM)    | builds, awaiting testing |
 | Raspberry Pi Pico 2      | RP2350, Cortex-M33F 150 MHz    | native USB (CDC-ACM)    | tested on hardware       |
 | Nordic nRF52840-DK       | nRF52840, Cortex-M4F 64 MHz    | J-Link VCP (UARTE0)     | builds, untested         |
+| ESP32 DevKit (classic)   | Xtensa LX6 240 MHz             | USB-UART chip (UART0)   | tested on hardware       |
 | ESP32-C3                 | RISC-V RV32IMC 160 MHz         | built-in USB Serial/JTAG| builds, untested         |
 
 ## Architecture
@@ -44,6 +45,7 @@ boards/
   rp-pico/               embassy-rp + embassy-usb (RP2040)
   rp-pico2/              embassy-rp + embassy-usb (RP2350, Arm cores)
   nrf52840-dk/           embassy-nrf
+  esp32/                 esp-hal + esp-rtos + esp-storage (Xtensa toolchain)
   esp32c3/               esp-hal + esp-rtos
 ```
 
@@ -455,6 +457,26 @@ cd boards/nrf52840-dk
 cargo run --release              # probe-rs through the on-board J-Link
 picocom -b 115200 /dev/ttyACM0
 ```
+
+### ESP32 (classic, Xtensa)
+
+The classic ESP32 needs Espressif's Rust toolchain for Xtensa, and espflash:
+
+```sh
+cargo install espup espflash --locked
+espup install --targets esp32
+. ~/export-esp.sh                # in every new terminal
+cd boards/esp32
+cargo run --release              # flashes and opens the serial monitor
+```
+
+The console is UART0 through the board's USB-UART chip (CP2102 or CH340, /dev/ttyUSB*),
+115200 baud. Opening the port resets the board on most DevKits (DTR/RTS drive EN and
+GPIO0), so the banner shows each time. The LED is GPIO2 and the button is BOOT (GPIO0).
+`pins` lists the rest: GPIO4/5, 12-19, 23 and 25-27 for gpio, ADC1 on GPIO32-36 and 39,
+I2C on GPIO21 (SDA) and GPIO22 (SCL). The files (384 KB), the temperature log and the
+saved settings live at the end of the 4 MB flash, so reflashing the program keeps them.
+The die temperature comes from the chip's own sensor, uncalibrated: it reads high.
 
 ### ESP32-C3
 

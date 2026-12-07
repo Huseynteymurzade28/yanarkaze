@@ -14,8 +14,8 @@ use crate::oled::Display;
 use crate::platform::System;
 use crate::settings::{self, Settings};
 use crate::state::{
-    ALERT_MILLI_C, BUTTON_PRESSES, BUTTON_RELEASE, BUTTON_SIGNAL, EVENTS, Event, GAME_ACTIVE, HISTORY_SECS, LedMode,
-    MORSE_MAX, SAMPLE, STAT_SHELL, STATS, TEMP_HISTORY, alert_limit_c, current_led_mode, set_led_mode,
+    BUTTON_PRESSES, BUTTON_RELEASE, BUTTON_SIGNAL, EVENTS, Event, GAME_ACTIVE, HISTORY_SECS, LedMode, MORSE_MAX,
+    SAMPLE, STAT_SHELL, STATS, TEMP_HISTORY, alert_limit_c, current_led_mode, set_led_mode,
 };
 use crate::term::Term;
 use crate::{VERSION, calc, fun, screens};
@@ -919,7 +919,7 @@ impl<S: System, R: Read, W: Write> Shell<S, R, W> {
             "run" => self.term.print("run cannot go inside repeat or every (a script can use them)\r\n").await,
             "alert" => match args.next().and_then(|v| v.parse::<f32>().ok()) {
                 Some(c) => {
-                    ALERT_MILLI_C.store((c * 1000.0) as i32, Ordering::Relaxed);
+                    crate::state::set_alert_limit_c(c);
                     out!(self.term, "temperature alert threshold set to {c:.1} C\r\n");
                 }
                 None => self.term.print("usage: alert <celsius>\r\n").await,

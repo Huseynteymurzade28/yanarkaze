@@ -47,6 +47,7 @@ pub use platform::{
     Area, BoardInfo, Button, HwError, Led, MemRegion, PinInfo, PinStyle, Pull, Reading, Sensor, Slept, System, Wake,
     Watchdog,
 };
+pub use state::set_alert_limit_c;
 
 /// Version of the core, shown by `info`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
