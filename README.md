@@ -473,7 +473,8 @@ cargo run --release              # flashes and opens the serial monitor
 The console is UART0 through the board's USB-UART chip (CP2102 or CH340, /dev/ttyUSB*),
 115200 baud. Opening the port resets the board on most DevKits (DTR/RTS drive EN and
 GPIO0), so the banner shows each time. The LED is GPIO2 and the button is BOOT (GPIO0).
-`pins` lists the rest: GPIO4/5, 12-19, 23 and 25-27 for gpio, ADC1 on GPIO32-36 and 39,
+`pins` lists the rest: GPIO4/5, 12-19, 23 and 25-27 for gpio and PWM (up to 8 pins at
+once, each at its own frequency, 1 Hz to 10 MHz), ADC1 on GPIO32-36 and 39,
 I2C on GPIO21 (SDA) and GPIO22 (SCL). The files (384 KB), the temperature log and the
 saved settings live at the end of the 4 MB flash, so reflashing the program keeps them.
 The die temperature comes from the chip's own sensor, uncalibrated: it reads high.

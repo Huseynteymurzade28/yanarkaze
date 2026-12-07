@@ -8,8 +8,9 @@
 //!               driver for it on this chip). It is uncalibrated: good for "warmer / colder".
 //!   watchdog -> TIMG1 main watchdog, 2 s timeout
 //!   RNG      -> hardware RNG
-//!   pins     -> GPIO4/5, 12-19, 23, 25-27 for gpio; GPIO32-36 and 39 for adc (ADC1, which
-//!               keeps working once WiFi is on); I2C0 on GPIO21 (SDA) and GPIO22 (SCL)
+//!   pins     -> GPIO4/5, 12-19, 23, 25-27 for gpio and PWM (LEDC, up to 8 pins at once);
+//!               GPIO32-36 and 39 for adc (ADC1, which keeps working once WiFi is on);
+//!               I2C0 on GPIO21 (SDA) and GPIO22 (SCL)
 //!   flash    -> the files, the temperature log and the settings sit at the end of the 4 MB
 //!               flash, past the program; reflashing the program leaves them alone
 //!
@@ -24,9 +25,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_executor::Spawner;
 use embassy_time::{Duration as EmbassyDuration, Timer, with_timeout};
 use esp_hal::analog::adc::{Adc, AdcCalLine, AdcConfig, AdcPin, Attenuation};
-use esp_hal::gpio::{Flex, Input, InputConfig, Level, Output, OutputConfig, Pull};
+use esp_hal::gpio::{Flex, Input, InputConfig, Level, Output, OutputConfig, OutputSignal, Pull};
 use esp_hal::i2c::master::{self as i2c, I2c};
-use esp_hal::peripherals::{ADC1, GPIO32, GPIO33, GPIO34, GPIO35, GPIO36, GPIO39, SENS, TIMG1};
+use esp_hal::peripherals::{ADC1, GPIO32, GPIO33, GPIO34, GPIO35, GPIO36, GPIO39, LEDC, SENS, TIMG1};
 use esp_hal::rng::Rng;
 use esp_hal::time::{Duration, Rate};
 use esp_hal::timer::timg::{MwdtStage, TimerGroup, Wdt};
@@ -68,20 +69,20 @@ static REGIONS: [MemRegion; 2] = [
 ];
 
 static PINS: [PinInfo; 20] = [
-    PinInfo { pin: 4, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 5, gpio: true, pwm: false, adc: false, note: "strapping pin: keep it high at boot" },
-    PinInfo { pin: 12, gpio: true, pwm: false, adc: false, note: "strapping pin: keep it low at boot" },
-    PinInfo { pin: 13, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 14, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 15, gpio: true, pwm: false, adc: false, note: "strapping pin" },
-    PinInfo { pin: 16, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 17, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 18, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 19, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 23, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 25, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 26, gpio: true, pwm: false, adc: false, note: "" },
-    PinInfo { pin: 27, gpio: true, pwm: false, adc: false, note: "" },
+    PinInfo { pin: 4, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 5, gpio: true, pwm: true, adc: false, note: "strapping pin: keep it high at boot" },
+    PinInfo { pin: 12, gpio: true, pwm: true, adc: false, note: "strapping pin: keep it low at boot" },
+    PinInfo { pin: 13, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 14, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 15, gpio: true, pwm: true, adc: false, note: "strapping pin" },
+    PinInfo { pin: 16, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 17, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 18, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 19, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 23, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 25, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 26, gpio: true, pwm: true, adc: false, note: "" },
+    PinInfo { pin: 27, gpio: true, pwm: true, adc: false, note: "" },
     PinInfo { pin: 32, gpio: false, pwm: false, adc: true, note: "ADC1 ch4" },
     PinInfo { pin: 33, gpio: false, pwm: false, adc: true, note: "ADC1 ch5" },
     PinInfo { pin: 34, gpio: false, pwm: false, adc: true, note: "ADC1 ch6, input only" },
@@ -247,6 +248,116 @@ impl AdcBank {
 
 const I2C_TIMEOUT: EmbassyDuration = EmbassyDuration::from_millis(50);
 
+// ---------------------------------------------------------------------------
+// PWM: the LED controller (LEDC), driven through its registers
+// ---------------------------------------------------------------------------
+
+/// LEDC counts the 80 MHz APB clock.
+const PWM_CLOCK_HZ: u64 = 80_000_000;
+const PWM_HZ: core::ops::RangeInclusive<u32> = 1..=10_000_000;
+/// As many pins as LEDC has channels and timers: eight, four high-speed and four low-speed.
+/// Each pin gets a channel and a timer of its own, so each keeps its own frequency.
+const PWM_SLOTS: usize = 8;
+
+const PWM_SIGNALS: [OutputSignal; PWM_SLOTS] = [
+    OutputSignal::LEDC_HS_SIG0,
+    OutputSignal::LEDC_HS_SIG1,
+    OutputSignal::LEDC_HS_SIG2,
+    OutputSignal::LEDC_HS_SIG3,
+    OutputSignal::LEDC_LS_SIG0,
+    OutputSignal::LEDC_LS_SIG1,
+    OutputSignal::LEDC_LS_SIG2,
+    OutputSignal::LEDC_LS_SIG3,
+];
+
+/// The timer settings for `freq_hz`: (divider in 1/256ths, duty resolution in bits, the
+/// frequency that gives). Of the finest few resolutions that let the divider be at least
+/// 1, the one that comes closest to `freq_hz`: the divider has only 8 fractional bits, so
+/// 1 kHz at 16 bits would be 1001.6 Hz, but at 14 bits exactly 1000.
+fn pwm_timing(freq_hz: u32) -> (u32, u8, u32) {
+    let freq = freq_hz as u64;
+    let ticks = PWM_CLOCK_HZ / freq; // per period, undivided
+    let finest = (63 - ticks.max(2).leading_zeros()).min(20) as u8;
+    let mut best = (0, 0, 0, u64::MAX);
+    for bits in (finest.saturating_sub(4).max(1)..=finest).rev() {
+        // The divider has 10 integer bits and 8 fractional ones.
+        let div = ((PWM_CLOCK_HZ << 8) + (freq << bits) / 2) / (freq << bits);
+        let div = div.clamp(256, (1 << 18) - 1);
+        let actual = (PWM_CLOCK_HZ << 8) / (div << bits);
+        let error = actual.abs_diff(freq);
+        if error < best.3 {
+            best = (div as u32, bits, actual as u32, error);
+        }
+    }
+    (best.0, best.1, best.2)
+}
+
+/// Sets up channel and timer `slot` (0-3 high-speed, 4-7 low-speed) for `freq_hz` at
+/// `duty` per mille; returns the frequency set.
+fn pwm_configure(slot: usize, freq_hz: u32, duty: u16) -> u32 {
+    let (div, bits, actual) = pwm_timing(freq_hz);
+    // Full on is 2^bits; the duty register has 4 fractional bits below that.
+    let level = ((1u64 << bits) * duty as u64 / 1000) as u32;
+    let ledc = LEDC::regs();
+    let n = slot % 4;
+    if slot < 4 {
+        ledc.hstimer(n).conf().write(|w| unsafe {
+            w.tick_sel().set_bit(); // APB
+            // Its reset value holds the timer in reset; write() starts from that.
+            w.rst().clear_bit();
+            w.pause().clear_bit();
+            w.div_num().bits(div);
+            w.duty_res().bits(bits)
+        });
+        let ch = ledc.hsch(n);
+        ch.hpoint().write(|w| unsafe { w.hpoint().bits(0) });
+        ch.duty().write(|w| unsafe { w.duty().bits(level << 4) });
+        ch.conf0().write(|w| unsafe { w.timer_sel().bits(n as u8).sig_out_en().set_bit() });
+        ch.conf1().write(|w| unsafe {
+            w.duty_start().set_bit();
+            w.duty_inc().set_bit();
+            w.duty_num().bits(1);
+            w.duty_cycle().bits(1);
+            w.duty_scale().bits(0)
+        });
+    } else {
+        ledc.lstimer(n).conf().write(|w| unsafe {
+            w.tick_sel().set_bit(); // SLOW_CLK, which is APB (set in main)
+            w.rst().clear_bit();
+            w.pause().clear_bit();
+            w.div_num().bits(div);
+            w.duty_res().bits(bits)
+        });
+        ledc.lstimer(n).conf().modify(|_, w| w.para_up().set_bit());
+        let ch = ledc.lsch(n);
+        ch.hpoint().write(|w| unsafe { w.hpoint().bits(0) });
+        ch.duty().write(|w| unsafe { w.duty().bits(level << 4) });
+        ch.conf0().write(|w| unsafe { w.timer_sel().bits(n as u8).sig_out_en().set_bit() });
+        ch.conf1().write(|w| unsafe {
+            w.duty_start().set_bit();
+            w.duty_inc().set_bit();
+            w.duty_num().bits(1);
+            w.duty_cycle().bits(1);
+            w.duty_scale().bits(0)
+        });
+        ch.conf0().modify(|_, w| w.para_up().set_bit());
+    }
+    actual
+}
+
+/// Stops channel `slot`, its output idle low.
+fn pwm_stop(slot: usize) {
+    let ledc = LEDC::regs();
+    let n = slot % 4;
+    if slot < 4 {
+        ledc.hsch(n).conf0().write(|w| w.sig_out_en().clear_bit());
+        ledc.hstimer(n).conf().modify(|_, w| w.pause().set_bit());
+    } else {
+        ledc.lsch(n).conf0().write(|w| w.sig_out_en().clear_bit().para_up().set_bit());
+        ledc.lstimer(n).conf().modify(|_, w| w.pause().set_bit().para_up().set_bit());
+    }
+}
+
 struct EspSystem {
     rng: Rng,
     reset_reason: &'static str,
@@ -256,6 +367,10 @@ struct EspSystem {
     adc: AdcBank,
     i2c: I2c<'static, Async>,
     i2c_config: i2c::Config,
+    /// Which pin each LEDC channel drives.
+    pwm: [Option<u8>; PWM_SLOTS],
+    /// Kept so LEDC stays clocked.
+    _ledc: esp_hal::ledc::Ledc<'static>,
 }
 
 impl EspSystem {
@@ -265,6 +380,17 @@ impl EspSystem {
             Some(flex) => Ok(flex),
             None if is_adc => Err(HwError::WrongPin),
             None => Err(HwError::NoSuchPin),
+        }
+    }
+
+    /// Hands a pin back to the GPIO block after it was used for PWM, and frees its channel.
+    fn unmux_pwm(&mut self, pin: u8) {
+        if let Some(slot) = self.pwm.iter().position(|&p| p == Some(pin)) {
+            pwm_stop(slot);
+            self.pwm[slot] = None;
+            if let Some(flex) = self.gpios[pin as usize].as_ref() {
+                PWM_SIGNALS[slot].disconnect_from(flex);
+            }
         }
     }
 
@@ -369,6 +495,8 @@ impl System for EspSystem {
     }
 
     fn gpio_write(&mut self, pin: u8, high: bool) -> Result<(), HwError> {
+        self.flex(pin)?;
+        self.unmux_pwm(pin);
         let flex = self.flex(pin)?;
         flex.set_level(if high { Level::High } else { Level::Low });
         flex.set_output_enable(true);
@@ -376,6 +504,8 @@ impl System for EspSystem {
     }
 
     fn gpio_read(&mut self, pin: u8, pull: yanarkaze_core::Pull) -> Result<bool, HwError> {
+        self.flex(pin)?;
+        self.unmux_pwm(pin);
         let flex = self.flex(pin)?;
         flex.set_output_enable(false);
         flex.apply_input_config(&InputConfig::default().with_pull(match pull {
@@ -388,6 +518,26 @@ impl System for EspSystem {
         let start = esp_hal::time::Instant::now();
         while start.elapsed() < Duration::from_micros(10) {}
         Ok(flex.is_high())
+    }
+
+    fn pwm_set(&mut self, pin: u8, freq_hz: u32, duty: u16) -> Result<u32, HwError> {
+        self.flex(pin)?;
+        if !PWM_HZ.contains(&freq_hz) || duty > 1000 {
+            return Err(HwError::OutOfRange);
+        }
+        let slot = match self.pwm.iter().position(|&p| p == Some(pin)) {
+            Some(slot) => slot,
+            // All eight channels busy: a ninth pin cannot have one.
+            None => self.pwm.iter().position(Option::is_none).ok_or(HwError::OutOfRange)?,
+        };
+        let actual = pwm_configure(slot, freq_hz, duty);
+        if self.pwm[slot].is_none() {
+            self.pwm[slot] = Some(pin);
+            let flex = self.flex(pin)?;
+            flex.set_output_enable(true);
+            PWM_SIGNALS[slot].connect_to(flex);
+        }
+        Ok(actual)
     }
 
     async fn adc_read(&mut self, pin: u8) -> Result<u32, HwError> {
@@ -558,7 +708,21 @@ async fn main(spawner: Spawner) {
     let mut flash = FlashStorage::new(p.FLASH);
     AREAS_FREE.store(image_end(&mut flash).is_some_and(|end| end <= FILES_OFFSET), Ordering::Relaxed);
 
-    let sys = EspSystem { rng: Rng::new(), reset_reason: reason.as_str(), flash, gpios, adc, i2c, i2c_config };
+    // LEDC for PWM; its low-speed half counts APB too.
+    let ledc = esp_hal::ledc::Ledc::new(p.LEDC);
+    LEDC::regs().conf().write(|w| w.apb_clk_sel().set_bit());
+
+    let sys = EspSystem {
+        rng: Rng::new(),
+        reset_reason: reason.as_str(),
+        flash,
+        gpios,
+        adc,
+        i2c,
+        i2c_config,
+        pwm: [None; PWM_SLOTS],
+        _ledc: ledc,
+    };
 
     spawner.spawn(shell_task(sys, rx, tx, spawner).unwrap());
     spawner.spawn(led_task(led).unwrap());
