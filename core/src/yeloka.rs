@@ -11,7 +11,7 @@
 //! ```
 //!
 //! So far: integers, floats and strings, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`,
-//! `if` / `else`, `while` with `break` / `continue`, functions (`fn sq(x) { return x * x }`) and calls like
+//! `if` / `else`, `while` and `for` with `break` / `continue`, functions (`fn sq(x) { return x * x }`) and calls like
 //! `sleep(500)` or `temp()`, which the shell answers.
 //!
 //! A `fn` is defined at the top level and can be called from anywhere, before its
@@ -30,7 +30,8 @@
 //!
 //! Lists hold numbers and strings (not other lists): `let t = [21.5, 22.0]`, `t[0]`,
 //! `t[-1]` (the last), `t[1] = 3`, `len(t)`, `push(t, x)` adds at the end, `pop(t)` takes
-//! the last off and gives it. A list is shared, not copied: after `let u = t`, a `push(u, 1)`
+//! the last off and gives it, `del(t, i)` takes item `i` out and gives it. `for x in t { }`
+//! goes round once for each item, `x` being the item (`break` and `continue` work in it). A list is shared, not copied: after `let u = t`, a `push(u, 1)`
 //! shows in `t` too. `print t` shows `[21.5, 22.0]`, and a list given to the shell (to
 //! `append`, say) goes as that text. All lists share a room of [`LIST_ITEMS`] items, which
 //! is compacted like the strings' when it fills up. `len` of a string counts its characters.
@@ -280,8 +281,21 @@ enum Frame {
     Branch,
     /// The body of the `while` at this position: when it ends, the `while` runs again.
     Loop(usize),
+    /// The body of a `for`: when it ends, it runs again for the next item.
+    For(ForLoop),
     /// The body of a `fn`, and what to go back to when it returns.
     Call(Caller),
+}
+
+/// A `for x in list` going round: its body (after the `{`), the variable `x` is (by its
+/// place in [`Program::vars`]), the list (held here, so it is not cleared away while the
+/// loop runs) and the item it is at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ForLoop {
+    body: usize,
+    var: usize,
+    list: usize,
+    at: usize,
 }
 
 /// Where a call to a `fn` came from: what the program goes back to when it returns.
@@ -491,6 +505,11 @@ impl Program {
         for v in self.vars.iter().map(|v| v.2).chain(self.replies.iter().copied()) {
             if let Value::List(id) = v {
                 live[id] = true;
+            }
+        }
+        for f in &self.frames {
+            if let Frame::For(f) = f {
+                live[f.list] = true;
             }
         }
         let mut moved = [false; MAX_LISTS];
@@ -850,6 +869,17 @@ impl<'a> Interp<'a, '_> {
         Ok(())
     }
 
+    /// `del(list, i)`: the items after it move down.
+    fn del_item(&mut self, list: Value, i: Value) -> R<Value> {
+        let at = self.place(list, i)?;
+        let (id, mut s) = self.span(list)?;
+        let v = self.p.items[at];
+        self.p.items.copy_within(at + 1..s.start + s.len, at);
+        s.len -= 1;
+        self.p.lists[id] = Some(s);
+        Ok(v)
+    }
+
     /// `pop(list)`.
     fn pop_item(&mut self, list: Value) -> R<Value> {
         let (id, mut s) = self.span(list)?;
@@ -862,7 +892,7 @@ impl<'a> Interp<'a, '_> {
     }
 
     /// The calls about lists, which the language answers itself unless a `fn` has the
-    /// name. `push` and `pop` change a list, so each is kept as a reply like the shell's
+    /// name. `push`, `pop` and `del` change a list, so each is kept as a reply like the shell's
     /// calls: when the statement runs again, it is not done again.
     fn list_call(&mut self, name: &str, args: &[Value]) -> Option<R<Value>> {
         Some(match (name, args) {
@@ -873,7 +903,8 @@ impl<'a> Interp<'a, '_> {
             },
             ("push", [list, v]) => self.changing(|i| i.push_item(*list, *v).map(|()| Value::Int(0))),
             ("pop", [list]) => self.changing(|i| i.pop_item(*list)),
-            ("len" | "push" | "pop", _) => Err(ErrorKind::WrongArgumentCount),
+            ("del", [list, at]) => self.changing(|i| i.del_item(*list, *at)),
+            ("len" | "push" | "pop" | "del", _) => Err(ErrorKind::WrongArgumentCount),
             _ => return None,
         })
     }
@@ -1155,6 +1186,22 @@ impl<'a> Interp<'a, '_> {
         self.p.vars.push((start, start + name.len(), v)).map_err(|_| ErrorKind::TooManyVariables)
     }
 
+    /// At the end of a `for`'s body (just past its `}`): round again with the next item, or
+    /// on past the loop. The list is looked at afresh, so a `push` in the body is gone round
+    /// too.
+    fn for_next(&mut self, f: ForLoop) -> R<()> {
+        let at = f.at + 1;
+        match self.p.lists[f.list] {
+            Some(s) if at < s.len => {
+                self.p.vars[f.var].2 = self.p.items[s.start + at];
+                let _ = self.p.frames.push(Frame::For(ForLoop { at, ..f })); // room: it was just popped
+                self.p.pos = f.body;
+                Ok(())
+            }
+            _ => self.end_statement(),
+        }
+    }
+
     /// Skips a `{ ... }` block (the `{` is next).
     fn skip_block(&mut self) -> R<()> {
         self.expect("{")?;
@@ -1234,6 +1281,7 @@ impl<'a> Interp<'a, '_> {
                     self.end_statement()?;
                 }
                 Some(Frame::Loop(at)) => self.p.pos = at,
+                Some(Frame::For(f)) => self.for_next(f)?,
                 Some(Frame::Call(caller)) => self.leave(caller, Value::Int(0)), // the end: returns 0
             },
             Tok::Ident("fn") => {
@@ -1269,7 +1317,10 @@ impl<'a> Interp<'a, '_> {
                 let Some(i) = frames.iter().rposition(|f| !matches!(f, Frame::Branch)) else {
                     return Err(ErrorKind::BreakOutside);
                 };
-                let Frame::Loop(at) = frames[i] else { return Err(ErrorKind::BreakOutside) };
+                let frame = frames[i];
+                if matches!(frame, Frame::Call(_)) {
+                    return Err(ErrorKind::BreakOutside);
+                }
                 // Out of the branches it is in, and the loop's body: past as many `}`s.
                 let mut open = frames.len() - i;
                 frames.truncate(i);
@@ -1281,10 +1332,11 @@ impl<'a> Interp<'a, '_> {
                         _ => {}
                     }
                 }
-                if word == "continue" {
-                    self.p.pos = at; // the `while`, so its condition is worked out again
-                } else {
-                    self.end_statement()?;
+                match frame {
+                    // The `while`, so its condition is worked out again.
+                    Frame::Loop(at) if word == "continue" => self.p.pos = at,
+                    Frame::For(f) if word == "continue" => self.for_next(f)?,
+                    _ => self.end_statement()?,
                 }
             }
             Tok::Ident("let") => {
@@ -1316,6 +1368,24 @@ impl<'a> Interp<'a, '_> {
                 return Ok(Step::Printed);
             }
             Tok::Ident("if") => self.if_rest()?,
+            Tok::Ident("for") => {
+                let Tok::Ident(name) = self.next() else { return Err(ErrorKind::Syntax) };
+                if self.next() != Tok::Ident("in") {
+                    return Err(ErrorKind::Syntax);
+                }
+                let list = self.expr()?;
+                let (id, s) = self.span(list)?;
+                if s.len == 0 {
+                    self.skip_block()?;
+                    self.end_statement()?;
+                } else {
+                    self.let_var(name, self.p.items[s.start])?;
+                    let var = self.var(name).ok_or(ErrorKind::UnknownVariable)?;
+                    self.expect("{")?;
+                    let f = ForLoop { body: self.p.pos, var, list: id, at: 0 };
+                    self.p.frames.push(Frame::For(f)).map_err(|_| ErrorKind::TooDeep)?;
+                }
+            }
             Tok::Ident("while") => {
                 if self.expr()?.truth()? {
                     self.open(Frame::Loop(here))?;
@@ -1890,7 +1960,7 @@ mod tests {
     #[test]
     fn the_last_ten_readings() {
         // The example in the README, ending after 13 readings of 1, 2, 3, ...
-        let src = "let last = []\nlet n = 0\nwhile n < 13 {\n    if len(last) < 10 { push(last, temp()) } else { last[n % 10] = temp() }   # the oldest goes\n    n = n + 1\n    let sum = 0.0\n    let i = 0\n    while i < len(last) { sum = sum + last[i]; i = i + 1 }\n    print \"avg\", round(sum / len(last), 1), \"of\", len(last)\n}\nprint last";
+        let src = "let last = []\nlet n = 0\nwhile n < 13 {\n    if len(last) < 10 { push(last, temp()) } else { last[n % 10] = temp() }   # the oldest goes\n    n = n + 1\n    let sum = 0.0\n    for x in last { sum = sum + x }\n    print \"avg\", round(sum / len(last), 1), \"of\", len(last)\n}\nprint last";
         let mut reading = 0;
         let (out, result) = run_with(src, |_| {
             reading += 1;
@@ -1901,5 +1971,50 @@ mod tests {
         assert_eq!(lines[0], "avg 1.0 of 1");
         assert_eq!(lines[12], "avg 8.5 of 10"); // 4 to 13
         assert_eq!(lines[13], "[11, 12, 13, 4, 5, 6, 7, 8, 9, 10]");
+    }
+
+    #[test]
+    fn for_loops() {
+        assert_eq!(
+            out("let s = 0\nfor x in [1, 2, 3] { s = s + x; print x }\nprint \"sum\", s, x"),
+            "1\n2\n3\nsum 6 3\n"
+        );
+        assert_eq!(out("for x in [] { print \"never\" }\nprint \"after\""), "after\n");
+        // break and continue, inside branches, and loops inside loops.
+        let src = "for x in [1, 2, 3, 4, 5] {\n  if x == 2 { continue }\n  if x == 4 { break }\n  for y in [\"a\", \"b\"] { print x, y }\n}\nprint \"done\"";
+        assert_eq!(out(src), "1 a\n1 b\n3 a\n3 b\ndone\n");
+        // The list is worked out once, even when it comes from a fn or the shell...
+        let src = "fn three() {\n  print \"made\"\n  return [7, 8, 9]\n}\nfor x in three() { print x }";
+        assert_eq!(out(src), "made\n7\n8\n9\n");
+        // ...and is kept while the loop goes round, though no variable holds it.
+        let src = "for x in [1, 2, 3] {\n  let i = 0\n  while i < 40 { let g = [i, i, i, i, i, i, i, i]; i = i + 1 }\n  print x\n}";
+        assert_eq!(out(src), "1\n2\n3\n");
+        // What the body pushes is gone round too.
+        assert_eq!(out("let t = [1]\nfor x in t { if x < 3 { push(t, x + 1) }; print x }"), "1\n2\n3\n");
+        // Inside a fn, with return from the middle.
+        let src = "fn find(t, v) {\n  let i = 0\n  for x in t {\n    if x == v { return i }\n    i = i + 1\n  }\n  return -1\n}\nprint find([\"a\", \"b\", \"c\"], \"c\"), find([1], 2)";
+        assert_eq!(out(src), "2 -1\n");
+        let kind = |src: &str| run(src).1.unwrap_err().kind;
+        assert_eq!(kind("for x in 5 { }"), ErrorKind::NotAList);
+        assert_eq!(kind("for x [1] { }"), ErrorKind::Syntax);
+        assert_eq!(kind("for x in [1] {\n  fn f() { }\n}"), ErrorKind::FnNotAtTop);
+    }
+
+    #[test]
+    fn del() {
+        assert_eq!(
+            out("let t = [1, 2, 3, 4]\nprint del(t, 1), t, del(t, -1), t, del(t, 0), t"),
+            "2 [1, 3, 4] 4 [1, 3] 1 [3]\n"
+        );
+        // Done once, though the statement runs again for the call after it.
+        let (out, result) = run_with("let t = [5, 6, 7]\nprint del(t, 0) + temp(), t", |_| 10);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, "15 [6, 7]\n");
+        // The room it leaves is used again.
+        assert_eq!(super::tests::out("let t = [1, 2, 3]\ndel(t, 0)\npush(t, 9)\nprint t"), "[2, 3, 9]\n");
+        let kind = |src: &str| run(src).1.unwrap_err().kind;
+        assert_eq!(kind("let t = [1]\ndel(t, 1)"), ErrorKind::BadIndex);
+        assert_eq!(kind("let t = []\ndel(t, 0)"), ErrorKind::BadIndex);
+        assert_eq!(kind("del([1])"), ErrorKind::WrongArgumentCount);
     }
 }
