@@ -219,7 +219,7 @@ yanarkaze> run greet Ayse > out.txt    -> what it printed, in a file
 
 yeloka is a small language for scripts that need logic, just begun: integers, floats and
 strings, variables, `+ - * / %`, comparisons, `and` / `or` / `not`, `print`, `if` / `else if` / `else` and
-`while` (with `break` and `continue`), functions, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
+`while` (with `break` and `continue`), functions, lists, `#` comments. Each line prints as soon as `print` runs it, and a key stops the
 program, so a loop that never ends is fine. Its files end in `.ylk`, and start like scripts:
 `yeloka blink.ylk`, `run blink` or just `blink` (when there is no `blink.ynk`), from a script
 too, and at every boot with `autorun blink; save`. It reaches the hardware through calls:
@@ -257,6 +257,28 @@ as `7.0`. `int(x)` cuts a float toward zero, `round(x)` rounds it (`round(2.5)` 
 (`round(50.387, 1)` is 50.4) and
 `float(x)` makes a whole number a float. Where the shell needs a whole number (`sleep`,
 `gpio`, ...), a float is rounded.
+
+Lists hold numbers and strings: `let t = [21.5, 22.0]`. `t[0]` is the first, `t[-1]` the
+last, `t[1] = 3` changes one, `len(t)` counts them, `push(t, x)` adds one at the end and
+`pop(t)` takes the last off and gives it. A list is shared, not copied: after `let u = t`,
+pushing to `u` shows in `t` too. `print t` shows `[21.5, 22.0]`, and a list passed to the
+shell (`append("log.txt", t)`) goes as that text. All lists share room for 256 items; the
+ones no longer in use are cleared away when it fills up. A list cannot hold another list.
+
+```
+# the last 10 readings, and their average
+let last = []
+let n = 0
+while 1 {
+    if len(last) < 10 { push(last, temp()) } else { last[n % 10] = temp() }   # the oldest goes
+    n = n + 1
+    let sum = 0.0
+    let i = 0
+    while i < len(last) { sum = sum + last[i]; i = i + 1 }
+    print "avg", round(sum / len(last), 1), "of", len(last)
+    sleep(1000)
+}
+```
 
 Functions are defined with `fn`, at the top level, and can be called before their
 definition. Their parameters and `let`s are their own; the top level's variables can be read

@@ -28,6 +28,13 @@
 //! where it is in the source; a joined one is in a room of [`STRINGS`] bytes, which is
 //! compacted when it fills up (see [`Program::step`]).
 //!
+//! Lists hold numbers and strings (not other lists): `let t = [21.5, 22.0]`, `t[0]`,
+//! `t[-1]` (the last), `t[1] = 3`, `len(t)`, `push(t, x)` adds at the end, `pop(t)` takes
+//! the last off and gives it. A list is shared, not copied: after `let u = t`, a `push(u, 1)`
+//! shows in `t` too. `print t` shows `[21.5, 22.0]`, and a list given to the shell (to
+//! `append`, say) goes as that text. All lists share a room of [`LIST_ITEMS`] items, which
+//! is compacted like the strings' when it fills up. `len` of a string counts its characters.
+//!
 //! It runs straight from the source text (no syntax tree, so no heap), one statement per
 //! [`Program::step`], so the shell prints each line as it comes and a key stops a program
 //! that does not end. The blocks it is inside are a small stack: at the `}` of a loop it
@@ -74,6 +81,10 @@ pub const ARG: usize = LINE;
 pub const STRINGS: usize = 1024;
 /// Function names are cut to this (the shell's are all shorter).
 const NAME: usize = 16;
+/// The room for the items of all lists together.
+pub const LIST_ITEMS: usize = 256;
+/// Lists, counting the ones no variable holds any more until they are cleared away.
+const MAX_LISTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -91,8 +102,19 @@ pub enum ErrorKind {
     ReturnOutside,
     BreakOutside,
     WrongArgumentCount,
-    /// A string where a number is needed.
+    /// A string or a list where a number is needed.
     NotANumber,
+    /// Something else where a list is needed (or, for `len`, a list or a string).
+    NotAList,
+    /// An index that is not a whole number inside the list.
+    BadIndex,
+    /// `pop` on an empty list.
+    EmptyList,
+    /// A list put into a list.
+    ListInList,
+    /// The lists do not fit in [`LIST_ITEMS`] items and [`MAX_LISTS`] lists, even after the
+    /// ones no longer used have gone.
+    ListsFull,
     /// `round`'s digits are not 0 to 6.
     BadDigits,
     /// The strings made by joining do not fit in [`STRINGS`], even after the ones no longer
@@ -127,7 +149,12 @@ impl core::fmt::Display for Error {
             ErrorKind::ReturnOutside => "return outside a function",
             ErrorKind::BreakOutside => "break or continue outside a loop",
             ErrorKind::WrongArgumentCount => "wrong number of arguments for this function",
-            ErrorKind::NotANumber => "a string where a number is needed",
+            ErrorKind::NotANumber => "a string or a list where a number is needed",
+            ErrorKind::NotAList => "a list is needed here (len takes a string too)",
+            ErrorKind::BadIndex => "no such place in the list (0 to len - 1, or -1 for the last)",
+            ErrorKind::EmptyList => "pop from an empty list",
+            ErrorKind::ListInList => "a list cannot hold another list",
+            ErrorKind::ListsFull => "out of room for lists (256 items in 32 lists)",
             ErrorKind::BadDigits => "round(x, digits): digits must be 0 to 6",
             ErrorKind::StringsFull => "out of room for strings (1024 bytes for joined text)",
             ErrorKind::Pending | ErrorKind::Entered => "a call is waiting",
@@ -183,12 +210,14 @@ impl From<f32> for Num {
 /// A value: a whole number, a float, or a string. A string written in the program is where
 /// its text is in the source (it needs no room of its own); one made by joining is in
 /// [`Program::strings`]. Neither is ever empty as a `Joined`: an empty one is `Str(0, 0)`.
+/// A list is its place in [`Program::lists`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Value {
     Int(i32),
     Float(f32),
     Str(usize, usize),
     Joined(usize, usize),
+    List(usize),
 }
 
 impl Value {
@@ -196,7 +225,7 @@ impl Value {
         match self {
             Value::Int(n) => Ok(Num::Int(n)),
             Value::Float(x) => Ok(Num::Float(x)),
-            Value::Str(..) | Value::Joined(..) => Err(ErrorKind::NotANumber),
+            Value::Str(..) | Value::Joined(..) | Value::List(_) => Err(ErrorKind::NotANumber),
         }
     }
 
@@ -233,6 +262,15 @@ impl From<bool> for Value {
     fn from(b: bool) -> Self {
         Value::Int(b as i32)
     }
+}
+
+/// Where a list's items are in [`Program::items`]: `len` of them from `start`, in a place
+/// with room for `cap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Span {
+    start: usize,
+    len: usize,
+    cap: usize,
 }
 
 /// A block the program is inside.
@@ -297,6 +335,11 @@ pub struct Program {
     /// The text of the strings made by joining, one after another. When it is full, the
     /// ones no variable or reply holds any more are dropped ([`Program::compact`]).
     strings: heapless::Vec<u8, STRINGS>,
+    /// The items of the lists, each list's in one place. A list grows where it is: the
+    /// items after it move up to make room.
+    items: heapless::Vec<Value, LIST_ITEMS>,
+    /// The lists, by number; `None` for a free number.
+    lists: [Option<Span>; MAX_LISTS],
     /// The results of the calls the statements made so far, in order: the running
     /// statement's are from `reply_base` on, the ones below belong to statements waiting
     /// for a `fn` to return.
@@ -324,6 +367,8 @@ impl Program {
             scanned: false,
             out: String::new(),
             strings: heapless::Vec::new(),
+            items: heapless::Vec::new(),
+            lists: [None; MAX_LISTS],
             replies: heapless::Vec::new(),
             reply_base: 0,
             again: false,
@@ -346,6 +391,8 @@ impl Program {
         self.scanned = false;
         self.out.clear();
         self.strings.clear();
+        self.items.clear();
+        self.lists = [None; MAX_LISTS];
         self.replies.clear();
         self.reply_base = 0;
         self.again = false;
@@ -369,9 +416,10 @@ impl Program {
         self.statement = self.pos;
         self.calls = 0;
         let mut result = (Interp { src, p: self }).step();
-        if result == Err(ErrorKind::StringsFull) {
+        if matches!(result, Err(ErrorKind::StringsFull | ErrorKind::ListsFull)) {
             // Nothing the statement did has been kept (only whole statements change
-            // anything, and its calls' replies stay), so it can run again with more room.
+            // anything, and its calls' replies stay; a `push` or `pop` is one of those calls,
+            // so it is not done twice), so it can run again with more room.
             self.compact();
             self.pos = self.statement;
             self.calls = 0;
@@ -419,18 +467,58 @@ impl Program {
         true
     }
 
-    /// Where the joined strings the variables and replies hold are.
+    /// Where the joined strings the variables, replies and list items hold are.
     fn joined(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.vars.iter().map(|v| v.2).chain(self.replies.iter().copied()).filter_map(|v| match v {
+        let values = self.vars.iter().map(|v| v.2).chain(self.replies.iter().copied());
+        values.chain(self.items.iter().copied()).filter_map(|v| match v {
             Value::Joined(a, b) => Some((a, b)),
             _ => None,
         })
     }
 
-    /// Drops the joined strings that no variable or reply holds any more, moving the rest
-    /// down to the start of [`Program::strings`]. Between statements, those are all the
-    /// values there are.
+    /// Clears away the lists and joined strings that nothing holds any more. Between
+    /// statements, the variables and replies are all the values there are.
     fn compact(&mut self) {
+        self.compact_lists();
+        self.compact_strings();
+    }
+
+    /// Frees the lists no variable or reply holds (a list holds no lists), and moves the
+    /// items of the rest down to the start of [`Program::items`], without the room they had
+    /// to spare.
+    fn compact_lists(&mut self) {
+        let mut live = [false; MAX_LISTS];
+        for v in self.vars.iter().map(|v| v.2).chain(self.replies.iter().copied()) {
+            if let Value::List(id) = v {
+                live[id] = true;
+            }
+        }
+        let mut moved = [false; MAX_LISTS];
+        let mut kept = 0;
+        // Lowest place first, so each one moves down over places already moved or free.
+        loop {
+            let next = (0..MAX_LISTS)
+                .filter(|&i| live[i] && !moved[i])
+                .filter_map(|i| self.lists[i].map(|s| (s.start, i)))
+                .min();
+            let Some((_, i)) = next else { break };
+            let Some(s) = self.lists[i] else { break };
+            self.items.copy_within(s.start..s.start + s.len, kept);
+            self.lists[i] = Some(Span { start: kept, len: s.len, cap: s.len });
+            moved[i] = true;
+            kept += s.len;
+        }
+        for (slot, live) in self.lists.iter_mut().zip(live) {
+            if !live {
+                *slot = None;
+            }
+        }
+        self.items.truncate(kept);
+    }
+
+    /// Drops the joined strings that no value holds any more, moving the rest down to the
+    /// start of [`Program::strings`].
+    fn compact_strings(&mut self) {
         let mut kept = 0;
         let mut from = 0;
         // Strings that start in the same place are one growing string (`t = s + "!"` grows
@@ -440,7 +528,8 @@ impl Program {
             let Some(a) = self.joined().map(|(a, _)| a).filter(|&a| a >= from).min() else { break };
             let b = self.joined().filter(|&(s, _)| s == a).map(|(_, e)| e).max().unwrap_or(a);
             self.strings.copy_within(a..b, kept);
-            for v in self.vars.iter_mut().map(|v| &mut v.2).chain(self.replies.iter_mut()) {
+            let values = self.vars.iter_mut().map(|v| &mut v.2).chain(self.replies.iter_mut());
+            for v in values.chain(self.items.iter_mut()) {
                 if let Value::Joined(s, e) = *v
                     && s == a
                 {
@@ -587,13 +676,9 @@ impl<'a> Interp<'a, '_> {
         };
         self.next();
         let r = self.sum()?;
-        if matches!(op, "==" | "!=") && (l.is_str() || r.is_str()) {
-            // Strings are equal when their text is; a string never equals a number.
-            let same = match (self.text(l), self.text(r)) {
-                (Some(a), Some(b)) => a == b,
-                _ => false,
-            };
-            return Ok(Value::from(same == (op == "==")));
+        let list = |v| matches!(v, Value::List(_));
+        if matches!(op, "==" | "!=") && (l.is_str() || r.is_str() || list(l) || list(r)) {
+            return Ok(Value::from(self.same(l, r) == (op == "==")));
         }
         // Two whole numbers compare as they are, a float with anything as floats.
         let order = match (l.num()?, r.num()?) {
@@ -647,6 +732,18 @@ impl<'a> Interp<'a, '_> {
                 Num::Float(x) => Value::Float(-x),
             });
         }
+        let mut v = self.primary()?;
+        // `t[i]`
+        while self.peek().0 == Tok::Op("[") {
+            self.next();
+            let i = self.expr()?;
+            self.expect("]")?;
+            v = self.p.items[self.place(v, i)?];
+        }
+        Ok(v)
+    }
+
+    fn primary(&mut self) -> R<Value> {
         match self.next() {
             Tok::Num(n) => Ok(Value::Int(n)),
             Tok::Float(x) => Ok(Value::Float(x)),
@@ -661,7 +758,178 @@ impl<'a> Interp<'a, '_> {
                 self.expect(")")?;
                 Ok(v)
             }
+            Tok::Op("[") => self.literal(),
             _ => Err(ErrorKind::Syntax),
+        }
+    }
+
+    /// `[a, b, ...]` (the `[` was just read): a new list. It may go over several lines.
+    fn literal(&mut self) -> R<Value> {
+        let mut start = self.p.items.len();
+        let mut n = 0;
+        self.skip_ends();
+        if self.peek().0 != Tok::Op("]") {
+            loop {
+                let v = self.expr()?;
+                let v = self.item(v)?;
+                let items = &mut self.p.items;
+                if start + n != items.len() {
+                    // The item made a list of its own (`[len([1, 2])]`) after the ones so
+                    // far: they move past it, to stay in one place.
+                    let at = items.len();
+                    for k in start..start + n {
+                        items.push(items[k]).map_err(|_| ErrorKind::ListsFull)?;
+                    }
+                    start = at;
+                }
+                items.push(v).map_err(|_| ErrorKind::ListsFull)?;
+                n += 1;
+                self.skip_ends();
+                if self.peek().0 != Tok::Op(",") {
+                    break;
+                }
+                self.next();
+                self.skip_ends();
+            }
+        }
+        self.expect("]")?;
+        let id = self.p.lists.iter().position(Option::is_none).ok_or(ErrorKind::ListsFull)?;
+        self.p.lists[id] = Some(Span { start, len: n, cap: n });
+        Ok(Value::List(id))
+    }
+
+    /// A value that can go into a list: anything but a list.
+    fn item(&self, v: Value) -> R<Value> {
+        match v {
+            Value::List(_) => Err(ErrorKind::ListInList),
+            v => Ok(v),
+        }
+    }
+
+    /// The list a value is, and where it is.
+    fn span(&self, v: Value) -> R<(usize, Span)> {
+        match v {
+            Value::List(id) => self.p.lists[id].map(|s| (id, s)).ok_or(ErrorKind::NotAList),
+            _ => Err(ErrorKind::NotAList),
+        }
+    }
+
+    /// Where `list[i]` is in [`Program::items`]; `-1` is the last.
+    fn place(&self, list: Value, i: Value) -> R<usize> {
+        let (_, s) = self.span(list)?;
+        let Num::Int(i) = i.num()? else { return Err(ErrorKind::BadIndex) };
+        let i = if i < 0 { i as isize + s.len as isize } else { i as isize };
+        if i < 0 || i >= s.len as isize {
+            return Err(ErrorKind::BadIndex);
+        }
+        Ok(s.start + i as usize)
+    }
+
+    /// `push(list, v)`.
+    fn push_item(&mut self, list: Value, v: Value) -> R<()> {
+        let (id, mut s) = self.span(list)?;
+        let v = self.item(v)?;
+        if s.len < s.cap {
+            self.p.items[s.start + s.len] = v;
+        } else {
+            // No room to spare: the items after it move up by one (at the end, none do).
+            let at = s.start + s.cap;
+            self.p.items.insert(at, v).map_err(|_| ErrorKind::ListsFull)?;
+            for (other, slot) in self.p.lists.iter_mut().enumerate() {
+                if let Some(o) = slot
+                    && other != id
+                    && o.start >= at
+                {
+                    o.start += 1;
+                }
+            }
+            s.cap += 1;
+        }
+        s.len += 1;
+        self.p.lists[id] = Some(s);
+        Ok(())
+    }
+
+    /// `pop(list)`.
+    fn pop_item(&mut self, list: Value) -> R<Value> {
+        let (id, mut s) = self.span(list)?;
+        if s.len == 0 {
+            return Err(ErrorKind::EmptyList);
+        }
+        s.len -= 1;
+        self.p.lists[id] = Some(s);
+        Ok(self.p.items[s.start + s.len])
+    }
+
+    /// The calls about lists, which the language answers itself unless a `fn` has the
+    /// name. `push` and `pop` change a list, so each is kept as a reply like the shell's
+    /// calls: when the statement runs again, it is not done again.
+    fn list_call(&mut self, name: &str, args: &[Value]) -> Option<R<Value>> {
+        Some(match (name, args) {
+            ("len", [v]) => match (self.span(*v), self.text(*v)) {
+                (Ok((_, s)), _) => Ok(Value::Int(s.len as i32)),
+                (_, Some(t)) => Ok(Value::Int(t.chars().count() as i32)),
+                _ => Err(ErrorKind::NotAList),
+            },
+            ("push", [list, v]) => self.changing(|i| i.push_item(*list, *v).map(|()| Value::Int(0))),
+            ("pop", [list]) => self.changing(|i| i.pop_item(*list)),
+            ("len" | "push" | "pop", _) => Err(ErrorKind::WrongArgumentCount),
+            _ => return None,
+        })
+    }
+
+    /// A call that changes something, done once however often its statement runs.
+    fn changing(&mut self, f: impl FnOnce(&mut Self) -> R<Value>) -> R<Value> {
+        if let Some(v) = self.reply_slot()? {
+            return Ok(v);
+        }
+        let v = f(self)?;
+        let _ = self.p.replies.push(v); // room: `reply_slot` checked
+        Ok(v)
+    }
+
+    /// Whether two values are equal: numbers by value, strings by text, lists item by item.
+    fn same(&self, l: Value, r: Value) -> bool {
+        match (l, r) {
+            (Value::List(_), Value::List(_)) => {
+                let (Ok((_, a)), Ok((_, b))) = (self.span(l), self.span(r)) else { return false };
+                let items = &self.p.items;
+                a.len == b.len && (0..a.len).all(|k| self.same(items[a.start + k], items[b.start + k]))
+            }
+            (Value::List(_), _) | (_, Value::List(_)) => false,
+            _ if l.is_str() || r.is_str() => matches!((self.text(l), self.text(r)), (Some(a), Some(b)) if a == b),
+            _ => match (l.num(), r.num()) {
+                (Ok(Num::Int(a)), Ok(Num::Int(b))) => a == b,
+                _ => l.float().ok() == r.float().ok(),
+            },
+        }
+    }
+
+    /// Writes a value as `print` shows it, cut where `out` is full. A string in a list is in
+    /// quotes: `[1, "a"]`.
+    fn show<const N: usize>(&self, out: &mut String<N>, v: Value, quoted: bool) {
+        match v {
+            Value::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Value::Float(x) => write_float(out, x),
+            Value::List(_) => {
+                let Ok((_, s)) = self.span(v) else { return };
+                push_cut(out, "[");
+                for k in 0..s.len {
+                    if k > 0 {
+                        push_cut(out, ", ");
+                    }
+                    self.show(out, self.p.items[s.start + k], true);
+                }
+                push_cut(out, "]");
+            }
+            Value::Str(..) | Value::Joined(..) => {
+                let q = if quoted { "\"" } else { "" };
+                push_cut(out, q);
+                push_cut(out, self.text(v).unwrap_or(""));
+                push_cut(out, q);
+            }
         }
     }
 
@@ -689,17 +957,13 @@ impl<'a> Interp<'a, '_> {
 
     /// Adds a value's text to the end of the strings.
     fn push_text(&mut self, v: Value) -> R<()> {
-        let mut num: String<32> = String::new();
         let (a, b, joined) = match v {
             Value::Str(a, b) => (a, b, false),
             Value::Joined(a, b) => (a, b, true),
-            Value::Int(n) => {
-                let _ = write!(num, "{n}");
-                return self.p.strings.extend_from_slice(num.as_bytes()).map_err(|_| ErrorKind::StringsFull);
-            }
-            Value::Float(x) => {
-                write_float(&mut num, x);
-                return self.p.strings.extend_from_slice(num.as_bytes()).map_err(|_| ErrorKind::StringsFull);
+            Value::Int(_) | Value::Float(_) | Value::List(_) => {
+                let mut text: String<LINE> = String::new();
+                self.show(&mut text, v, false);
+                return self.p.strings.extend_from_slice(text.as_bytes()).map_err(|_| ErrorKind::StringsFull);
             }
         };
         if self.p.strings.len() + (b - a) > STRINGS {
@@ -735,7 +999,7 @@ impl<'a> Interp<'a, '_> {
         self.expect(")")?;
         let user = self.p.fns.iter().position(|f| &self.src[f.name.0..f.name.1] == name);
         if user.is_none()
-            && let Some(v) = builtin(name, &args)
+            && let Some(v) = builtin(name, &args).or_else(|| self.list_call(name, &args))
         {
             return v;
         }
@@ -750,7 +1014,11 @@ impl<'a> Interp<'a, '_> {
             .map(|&v| match v {
                 Value::Int(n) => Arg::Int(n),
                 Value::Float(x) => Arg::Float(x),
-                Value::Str(..) | Value::Joined(..) => Arg::Str(cut(self.text(v).unwrap_or(""))),
+                v => {
+                    let mut text = String::new();
+                    self.show(&mut text, v, false);
+                    Arg::Str(text)
+                }
             })
             .collect();
         self.p.call = Call { name: cut(name), args };
@@ -1027,25 +1295,16 @@ impl<'a> Interp<'a, '_> {
                 self.end_statement()?;
             }
             Tok::Ident("print") => {
-                self.p.out.clear();
+                let mut out: String<LINE> = String::new();
                 let mut first = true;
                 loop {
                     if !first {
-                        let _ = self.p.out.push(' ');
+                        let _ = out.push(' ');
                     }
                     first = false;
                     if !matches!(self.peek().0, Tok::End | Tok::Eof | Tok::Op("}")) {
-                        match self.expr()? {
-                            Value::Int(n) => {
-                                let _ = write!(self.p.out, "{n}");
-                            }
-                            Value::Float(x) => write_float(&mut self.p.out, x),
-                            v @ (Value::Str(..) | Value::Joined(..)) => {
-                                let s = text(self.src, &self.p.strings, v).unwrap_or("");
-                                let room = LINE - self.p.out.len();
-                                let _ = self.p.out.push_str(&s[..floor_char(s, room)]);
-                            }
-                        }
+                        let v = self.expr()?;
+                        self.show(&mut out, v, false);
                     }
                     if self.peek().0 != Tok::Op(",") {
                         break;
@@ -1053,6 +1312,7 @@ impl<'a> Interp<'a, '_> {
                     self.next();
                 }
                 self.end_statement()?;
+                self.p.out = out;
                 return Ok(Step::Printed);
             }
             Tok::Ident("if") => self.if_rest()?,
@@ -1066,6 +1326,18 @@ impl<'a> Interp<'a, '_> {
             }
             Tok::Ident(name) if self.peek().0 == Tok::Op("(") => {
                 self.call(name)?;
+                self.end_statement()?;
+            }
+            Tok::Ident(name) if self.peek().0 == Tok::Op("[") => {
+                // `t[i] = v`
+                let list = self.var(name).map(|i| self.p.vars[i].2).ok_or(ErrorKind::UnknownVariable)?;
+                self.next();
+                let i = self.expr()?;
+                self.expect("]")?;
+                self.expect("=")?;
+                let v = self.expr()?;
+                let at = self.place(list, i)?;
+                self.p.items[at] = self.item(v)?;
                 self.end_statement()?;
             }
             Tok::Ident(name) => {
@@ -1170,6 +1442,12 @@ pub fn write_float<const N: usize>(out: &mut String<N>, x: f32) {
 /// The longest start of `s` that fits in `n` bytes, on a character boundary.
 fn floor_char(s: &str, n: usize) -> usize {
     (0..=s.len().min(n)).rev().find(|&i| s.is_char_boundary(i)).unwrap_or(0)
+}
+
+/// Adds as much of `s` as fits.
+fn push_cut<const N: usize>(out: &mut String<N>, s: &str) {
+    let room = N - out.len();
+    let _ = out.push_str(&s[..floor_char(s, room)]);
 }
 
 fn cut<const N: usize>(s: &str) -> String<N> {
@@ -1539,5 +1817,89 @@ mod tests {
         let mut p = Program::new();
         assert_eq!(p.step("let s = read(\"f\")"), Ok(Step::Call));
         assert!(!p.reply_str(&"x".repeat(STRINGS + 1)));
+    }
+
+    #[test]
+    fn lists() {
+        assert_eq!(out("let t = [21.5, 22, \"x\"]\nprint t, len(t), t[0], t[-1]"), "[21.5, 22, \"x\"] 3 21.5 x\n");
+        assert_eq!(
+            out("let t = []\npush(t, 1); push(t, 2)\nt[0] = 5\nprint t, pop(t), t, len(\"ğün\")"),
+            "[5, 2] 2 [5] 3\n"
+        );
+        // Over several lines, and shared, not copied.
+        assert_eq!(out("let t = [\n  1,\n  2\n]\nlet u = t\npush(u, 3)\nprint t"), "[1, 2, 3]\n");
+        // Summing with a loop, and joining into text.
+        let src = "let t = [3, 4.5, 2]\nlet s = 0\nlet i = 0\nwhile i < len(t) { s = s + t[i]; i = i + 1 }\nprint \"sum \" + s + \" of \" + t";
+        assert_eq!(out(src), "sum 9.5 of [3, 4.5, 2]\n");
+        assert_eq!(out("print [1, \"a\"] == [1, \"a\"], [1] == [1.0], [1] != [2], [] == 0"), "1 1 1 0\n");
+        // A fn can fill a list it is given, and give one back.
+        let src = "fn up_to(n) {\n  let t = []\n  let i = 1\n  while i <= n { push(t, i); i = i + 1 }\n  return t\n}\nprint up_to(4)";
+        assert_eq!(out(src), "[1, 2, 3, 4]\n");
+        // An item that makes a list of its own.
+        assert_eq!(out("let a = [1, len([7, 8, 9]), 2]\npush(a, 3)\nprint a"), "[1, 3, 2, 3]\n");
+        let kind = |src: &str| run(src).1.unwrap_err().kind;
+        assert_eq!(kind("let t = [1]\nprint t[1]"), ErrorKind::BadIndex);
+        assert_eq!(kind("let t = [1]\nprint t[-2]"), ErrorKind::BadIndex);
+        assert_eq!(kind("let t = [1]\nprint t[0.5]"), ErrorKind::BadIndex);
+        assert_eq!(kind("let t = []\npop(t)"), ErrorKind::EmptyList);
+        assert_eq!(kind("let t = [[1]]"), ErrorKind::ListInList);
+        assert_eq!(kind("let t = [1]\nt[0] = t"), ErrorKind::ListInList);
+        assert_eq!(kind("let n = 1\nprint n[0]"), ErrorKind::NotAList);
+        assert_eq!(kind("print len(5)"), ErrorKind::NotAList);
+        assert_eq!(kind("print [1] + 1"), ErrorKind::NotANumber);
+        assert_eq!(kind("push([1])"), ErrorKind::WrongArgumentCount);
+    }
+
+    #[test]
+    fn push_and_pop_happen_once() {
+        // The statement runs again for each call to the shell: the push and pop are not
+        // done again.
+        let src = "let t = [10, 20]\npush(t, temp())\nprint pop(t) + temp(), t";
+        let (out, result) = run_with(src, |_| 1);
+        assert_eq!(result, Ok(()));
+        assert_eq!(out, "2 [10, 20]\n");
+        // A list goes to the shell as its text.
+        let mut seen = Vec::new();
+        let (_, result) = run_with("append(\"log\", [1, \"a\"])", |c| {
+            seen.push(c.args.clone());
+            0
+        });
+        assert_eq!(result, Ok(()));
+        assert_eq!(seen[0][1], Arg::Str(String::try_from("[1, \"a\"]").unwrap()));
+    }
+
+    #[test]
+    fn lists_no_longer_used_make_room() {
+        // A new list every time round, far more than fit: the old ones are cleared away,
+        // and the kept one, with the joined strings in it, stays whole.
+        let src = "let keep = [\"k\" + 1, 2]\nlet i = 0\nwhile i < 500 {\n  let g = [i, i, i, i]\n  push(g, \"x\" + i)\n  i = i + 1\n}\npush(keep, 3)\nprint keep, g";
+        assert_eq!(out(src), "[\"k1\", 2, 3] [499, 499, 499, 499, \"x499\"]\n");
+        // One list growing while others are made around it.
+        let src = "let t = []\nlet i = 0\nwhile i < 200 {\n  push(t, i)\n  let g = [1, 2, 3]\n  i = i + 1\n}\nprint len(t), t[0], t[199]";
+        assert_eq!(out(src), "200 0 199\n");
+        // Too many items kept at once.
+        assert_eq!(
+            run(&std::format!("let t = []\nlet i = 0\nwhile i <= {LIST_ITEMS} {{ push(t, i); i = i + 1 }}"))
+                .1
+                .unwrap_err()
+                .kind,
+            ErrorKind::ListsFull
+        );
+    }
+
+    #[test]
+    fn the_last_ten_readings() {
+        // The example in the README, ending after 13 readings of 1, 2, 3, ...
+        let src = "let last = []\nlet n = 0\nwhile n < 13 {\n    if len(last) < 10 { push(last, temp()) } else { last[n % 10] = temp() }   # the oldest goes\n    n = n + 1\n    let sum = 0.0\n    let i = 0\n    while i < len(last) { sum = sum + last[i]; i = i + 1 }\n    print \"avg\", round(sum / len(last), 1), \"of\", len(last)\n}\nprint last";
+        let mut reading = 0;
+        let (out, result) = run_with(src, |_| {
+            reading += 1;
+            reading
+        });
+        assert_eq!(result, Ok(()));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "avg 1.0 of 1");
+        assert_eq!(lines[12], "avg 8.5 of 10"); // 4 to 13
+        assert_eq!(lines[13], "[11, 12, 13, 4, 5, 6, 7, 8, 9, 10]");
     }
 }

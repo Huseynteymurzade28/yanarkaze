@@ -128,7 +128,7 @@ pub(crate) const FILE_COMMANDS: &[Command] = &[
     cmd(
         "yeloka",
         "<file>",
-        "run a yeloka program (.ylk): let, print, if/else, while, fn, floats, sleep(), gpio(), ...",
+        "run a yeloka program (.ylk): let, print, if/else, while, fn, floats, lists, sleep(), gpio(), ...",
     ),
     cmd("run", "<file> [args]", "run a script: a command per line, # comments, $1..$9 (or just: boot); or a .ylk"),
 ];
